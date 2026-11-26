@@ -24,8 +24,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.76';
+const APP_VERSION = '6.77';
 const APP_VERSION_NOTAS = [
+  'v6.77: Nuevos tipos: Quema prohibida, Quema controlada y Quema de basura o llantas. Al marcar un incendio de vegetación o una quema se abre una guía de 2 o 3 preguntas que le dice cuál marcar y cómo va en el RUE. El área afectada se puede anotar en fanegadas, cuadras, m² u otras unidades y la app la pasa sola a hectáreas.',
   'v6.76: Con señal débil la app abre más rápido con lo que ya tiene guardado y se actualiza sola por detrás. Si algo falla en su teléfono, la app ahora lo avisa sola al administrador para corregirlo.',
   'v6.75: El reporte avisa si las horas quedaron en desorden (por ejemplo, la salida antes de la llamada) y lo lleva a corregirlas. La pantalla de ingreso estrena fondo.',
   'v6.74: Control de acceso reforzado: una cuenta sin aprobar o bloqueada ya no puede entrar ni enviar, aunque tuviera la sesión abierta.',
@@ -292,10 +293,44 @@ const TIPOS_EVENTO = [
   // de interfaz" (que en realidad es fuego monte-pueblo). migrarInterfazAElectrico() en
   // Codigo.gs reetiqueta los reportes viejos una sola vez.
   'Incendio en red eléctrica',
+  // v6.77: las quemas tenían que marcarse como "Incendio forestal" o ir a "Otra": inflaban los
+  // incendios y no se podían pasar al RUE, que las cuenta aparte (QUEMA PROHIBIDA, OTRAS QUEMAS).
+  'Quema prohibida', 'Quema controlada', 'Quema de basura o llantas',
   'Rescate vehicular', 'Rescate en altura', 'Rescate acuático', 'Búsqueda y rescate',
   'Primeros auxilios', 'Traslado', 'Materiales peligrosos (MATPEL)',
   'Atención de árbol caído', 'Atención de abejas / avispas', 'Rescate animal',
   'Inundación / desastre natural', 'Colapso estructural', 'Otra'
+];
+
+/* v6.77: texto que VE la unidad en la casilla. El valor guardado no cambia (reportes viejos, RUE,
+   estadísticas y mapa siguen leyendo 'Incendio forestal'). Las unidades creían que "cobertura
+   vegetal" era otro tipo: para el IDEAM y el RUE es el mismo evento. */
+const ETIQUETA_TIPO = { 'Incendio forestal': 'Incendio forestal / cobertura vegetal' };
+
+/* v6.77: tipos que despliegan el apartado de fuego en vegetación (guía de clasificación) y, los
+   que queman vegetación, el área afectada con conversión de unidades. */
+const TIPOS_FUEGO_VEGETAL = ['Incendio forestal', 'Incendio de interfaz', 'Quema prohibida', 'Quema controlada', 'Quema de basura o llantas'];
+const TIPOS_CON_AREA = ['Incendio forestal', 'Incendio de interfaz', 'Quema prohibida', 'Quema controlada'];
+const RUE_FUEGO_VEGETAL = {
+  'Incendio forestal': 'INCENDIO FORESTAL (COBERTURA VEGETAL)',
+  'Incendio de interfaz': 'INCENDIO DE INTERFAZ',
+  'Quema prohibida': 'QUEMA PROHIBIDA (AFECTACIÓN VEGETAL < 1 ha)',
+  'Quema de basura o llantas': 'OTRAS QUEMAS PROHIBIDAS (BASURA, LLANTAS)',
+  'Quema controlada': 'OTROS (el RUE no tiene evento para la quema con permiso)'
+};
+/* Umbrales: conato < 5.000 m² (IDEAM); el evento del RUE "QUEMA PROHIBIDA" es para menos de 1 ha. */
+const HA_CONATO = 0.5;
+const HA_LIMITE_QUEMA = 1;
+/* Unidades de fábrica. El admin puede cambiarlas en el Panel (guardarUnidadesArea); ha y m² son
+   fijas porque lo guardado está en hectáreas. Fanegada, cuadra y plaza: 6.400 m² (80 × 80 m), lo
+   habitual en Colombia; hay variaciones regionales y por eso son editables. */
+const UNIDADES_AREA_FABRICA = [
+  { id: 'ha', nombre: 'ha', m2: 10000, activa: true, fija: true },
+  { id: 'm2', nombre: 'm²', m2: 1, activa: true, fija: true },
+  { id: 'km2', nombre: 'km²', m2: 1000000, activa: true },
+  { id: 'fanegada', nombre: 'Fanegada', m2: 6400, activa: true },
+  { id: 'cuadra', nombre: 'Cuadra', m2: 6400, activa: true },
+  { id: 'plaza', nombre: 'Plaza', m2: 6400, activa: false }
 ];
 
 const CAUSAS = [
@@ -966,6 +1001,8 @@ const app = {
         if (typeof _rp.data.esAdmin === 'boolean') this.usuario.esAdminSrv = _rp.data.esAdmin;
         // v6.13: escudo del cuerpo → se cachea y repinta el logo al instante.
         if (typeof _rp.data.escudoUrl === 'string') this._aplicarEscudo(_rp.data.escudoUrl);
+        // v6.77: unidades de área del cuerpo (null = las de fábrica).
+        if ('unidadesArea' in _rp.data) this._aplicarUnidadesArea(_rp.data.unidadesArea);
         this._ultimoErrorPase = '';
         this._ocultarAvisoSesionAdmin();
         await DB.guardarConfig('sesion', this.usuario);
@@ -1886,6 +1923,8 @@ const app = {
         this.usuario.pase = data.pase;
         this._ultimoErrorPase = '';
         this._ocultarAvisoSesionAdmin();
+        // v6.77: si el admin cambió las unidades de área, llegan al abrir la app con señal.
+        if ('unidadesArea' in data) this._aplicarUnidadesArea(data.unidadesArea);
         // v6.05: se refresca el privilegio desde la hoja en CADA arranque con
         // señal. Si cambió (te agregaron o te quitaron), la interfaz se redibuja
         // sola; si no, el menú seguiría mostrando lo de antes indefinidamente.
@@ -2145,16 +2184,21 @@ const app = {
     document.getElementById('tablaOrgs').innerHTML = '';
     this.recalcularPersonal();
     document.getElementById('autoCompletarInfo').classList.remove('visible');
+    this._vegCargar({});   // v6.77: apartado de fuego en vegetación en blanco y oculto
   },
 
   inicializarCheckboxes() {
     const clasif = document.getElementById('checkboxClasificacion');
     clasif.innerHTML = TIPOS_EVENTO.map(t => `
       <label class="checkbox-card">
-        <input type="checkbox" value="${t}" data-grupo="clasificacion">
-        <span>${t}</span>
+        <input type="checkbox" value="${app._esc(t)}" data-grupo="clasificacion">
+        <span>${app._esc(ETIQUETA_TIPO[t] || t)}</span>
       </label>
     `).join('');
+    // v6.77: marcar o desmarcar un tipo de fuego en vegetación despliega (o recoge) su apartado.
+    clasif.addEventListener('change', (ev) => {
+      if (ev.target && ev.target.matches('[data-grupo="clasificacion"]')) this._actualizarSeccionVegetal();
+    });
 
     const causas = document.getElementById('checkboxCausas');
     causas.innerHTML = CAUSAS.map(c => `
@@ -3334,6 +3378,7 @@ const app = {
     document.getElementById('f_viv_destruidas').value = r.viviendasDestruidas || 0;
     document.getElementById('f_viv_averiadas').value = r.viviendasAveriadas || 0;
     document.getElementById('f_hectareas').value = r.hectareas || 0;
+    this._vegCargar(r);   // v6.77: despliega el apartado si el reporte es de fuego en vegetación
     document.getElementById('f_vias').value = r.viasAfectadas || 0;
     document.getElementById('f_puentes').value = r.puentesAfectados || 0;
     document.getElementById('f_perdida').value = r.perdidaEstimada || 0;
@@ -3470,6 +3515,8 @@ const app = {
     } catch(eV) { /* validación nunca debe romper el envío */ }
     // v6.75: horas en desorden → confirmar antes de enviar
     try { if (!(await this._confirmarOrdenDeHoras(r))) return; } catch (eH) { /* nunca rompe el envío */ }
+    // v6.77: fuego en vegetación mal clasificado o sin área → confirmar antes de enviar
+    try { if (!(await this._confirmarAvisosVegetacion(r))) return; } catch (eV2) { /* nunca rompe el envío */ }
     this._enviandoReporte = true;
     if (btn) { btn.disabled = true; btn.style.opacity='0.65'; btn.innerHTML='<span class="ld-sirena"></span> Enviando...'; }
     try {
@@ -3911,6 +3958,7 @@ const app = {
     this._adminAutorizado = true;
     this.irA('pantallaPanelAdmin');
     this._pintarEscudoPanel();
+    this._pintarUnidadesAdmin();   // v6.77
     this._cargarFlota(true).then(() => this._renderFlotaAdmin()).catch(() => {});
     // v5.94: si venías de "Ver reporte completo" (p. ej. desde el Mapa de
     // Emergencias), la vista de detalle quedaba abierta y al reentrar al Panel
@@ -5010,6 +5058,8 @@ const app = {
 
     // v6.75: horas en desorden → confirmar antes de guardar
     try { if (!(await this._confirmarOrdenDeHoras(r))) return; } catch (eH) { /* nunca rompe el guardado */ }
+    // v6.77: fuego en vegetación mal clasificado o sin área → confirmar antes de guardar
+    try { if (!(await this._confirmarAvisosVegetacion(r))) return; } catch (eV2) { /* nunca rompe el guardado */ }
 
     // Aviso: las fotos NO se actualizan desde el editor admin
     // (las fotos del Sheet/Drive se mantienen intactas; este editor edita
@@ -7055,6 +7105,352 @@ ${anexo}`;
       setTimeout(() => { try { primero.focus(); } catch (e) {} }, 300);
     }
     return false;
+  },
+
+  /* ══════════ v6.77: FUEGO EN VEGETACIÓN Y QUEMAS ══════════
+     Las unidades confundían quema, quema controlada, incendio forestal y cobertura vegetal. Al marcar
+     uno de esos tipos se despliega, dentro de la sección 2:
+       1) una guía de 2 o 3 preguntas de campo que dice qué marcar y cómo va en el RUE, y
+       2) el área afectada en la unidad que use quien reporta, convertida a hectáreas.
+     Fuentes: IDEAM (incendio de la cobertura vegetal = fuego sin control sobre vegetación; conato
+     < 5.000 m²), Res. 532/2005 y 0358/2024 del Minambiente (quemas abiertas controladas), y la lista
+     de 48 eventos del RUE (QUEMA PROHIBIDA < 1 ha, OTRAS QUEMAS PROHIBIDAS, INCENDIO DE INTERFAZ).
+     El área se guarda SOLO en hectáreas, en el campo f_hectareas de siempre: las dos rutas de
+     guardado (envío y edición admin) y el esquema de la hoja no cambian. La guía no guarda nada. */
+  _veg: { material: '', control: '', permiso: '', viviendas: '' },
+
+  _unidadesArea(incluirOcultas) {
+    let lista = null;
+    try {
+      const raw = JSON.parse(localStorage.getItem('cbvi_unidades_area') || 'null');
+      if (Array.isArray(raw)) lista = raw;
+    } catch (e) { lista = null; }
+    const limpia = [];
+    const ids = {};
+    UNIDADES_AREA_FABRICA.filter(u => u.fija).forEach(u => { limpia.push(Object.assign({}, u)); ids[u.id] = true; });
+    (lista || UNIDADES_AREA_FABRICA).forEach(u => {
+      if (!u || ids[u.id]) return;
+      const m2 = Number(u.m2);
+      const nombre = String(u.nombre || '').trim().slice(0, 24);
+      if (!nombre || !(m2 > 0) || !isFinite(m2) || !/^[a-z0-9_-]{1,20}$/.test(String(u.id || ''))) return;
+      ids[u.id] = true;
+      limpia.push({ id: String(u.id), nombre: nombre, m2: m2, activa: u.activa !== false });
+    });
+    return incluirOcultas ? limpia : limpia.filter(u => u.activa);
+  },
+
+  _aplicarUnidadesArea(lista) {
+    try {
+      if (Array.isArray(lista)) localStorage.setItem('cbvi_unidades_area', JSON.stringify(lista));
+      else if (lista === null) localStorage.removeItem('cbvi_unidades_area');
+    } catch (e) {}
+    try { this._vegPintarArea(); } catch (e) {}
+    try { if (this.pantallaActual === 'pantallaPanelAdmin') this._pintarUnidadesAdmin(); } catch (e) {}
+  },
+
+  /* "1.500" = mil quinientos (punto de miles); "1,5" y "1.5" = uno y medio. Devuelve NaN si no es número. */
+  _numeroCO(txt) {
+    let s = String(txt == null ? '' : txt).trim().replace(/\s/g, '');
+    if (!s) return NaN;
+    if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
+    else if (/,/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
+    if (!/^\d*\.?\d+$/.test(s)) return NaN;
+    return Number(s);
+  },
+
+  _fmtCO(n) {
+    if (!isFinite(n)) return '—';
+    const dec = n === 0 ? 0 : (Math.abs(n) < 1 ? 4 : (Math.abs(n) < 100 ? 2 : 0));
+    return n.toLocaleString('es-CO', { maximumFractionDigits: dec });
+  },
+
+  _vegMarcados() {
+    return Array.from(document.querySelectorAll('[data-grupo="clasificacion"]:checked'))
+      .map(c => c.value).filter(t => TIPOS_FUEGO_VEGETAL.includes(t));
+  },
+
+  /* Resultado de la guía. Puro (sin DOM): lo prueba el guardián. null = faltan respuestas. */
+  _vegVeredicto(estado, ha) {
+    const e = estado || {};
+    const notas = [];
+    let tipo = null, porque = '';
+    if (e.material === 'res') {
+      tipo = 'Quema de basura o llantas';
+      porque = 'Se quema basura, llantas u otros residuos, no vegetación.';
+    } else if (e.material === 'veg' && e.control === 'si' && e.permiso) {
+      if (e.permiso === 'si') {
+        tipo = 'Quema controlada';
+        porque = 'Quien la prendió la mantiene bajo control y mostró permiso de la autoridad ambiental.';
+        notas.push('La Resolución 0358 de 2024 del Minambiente suspendió las quemas abiertas controladas en zonas rurales hasta que el IDEAM declare terminado El Niño. Confirme con la autoridad ambiental (CDA) que el permiso esté vigente: si no lo está, es quema prohibida.');
+      } else {
+        tipo = 'Quema prohibida';
+        porque = 'Está bajo control de quien la prendió, pero no tiene permiso de la autoridad ambiental.';
+      }
+    } else if (e.material === 'veg' && e.control === 'no' && e.viviendas) {
+      if (e.viviendas === 'si') {
+        tipo = 'Incendio de interfaz';
+        porque = 'El fuego se salió de control y alcanza o amenaza viviendas o construcciones.';
+      } else {
+        tipo = 'Incendio forestal';
+        porque = 'El fuego se propaga sin control sobre la vegetación: bosque, rastrojo, pasto o sabana.';
+      }
+    }
+    if (!tipo) return null;
+    const h = Number(ha);
+    if (tipo === 'Quema prohibida' && h >= HA_LIMITE_QUEMA) {
+      tipo = 'Incendio forestal';
+      porque = 'Era una quema sin permiso, pero ya afectó 1 ha o más de vegetación: el RUE la cuenta como incendio forestal.';
+    }
+    if ((tipo === 'Incendio forestal' || tipo === 'Incendio de interfaz') && h > 0 && h < HA_CONATO) {
+      notas.push('Menos de 0,5 ha: el IDEAM lo llama conato. En el RUE se registra con este mismo evento.');
+    }
+    return { tipo: tipo, porque: porque, rue: RUE_FUEGO_VEGETAL[tipo], notas: notas };
+  },
+
+  /* Muestra u oculta el apartado según lo marcado y lo repinta. Se llama al marcar casillas, al
+     cargar un reporte y al limpiar el formulario. */
+  _actualizarSeccionVegetal() {
+    const sec = document.getElementById('secVegetal');
+    if (!sec) return;
+    const marcados = this._vegMarcados();
+    const visible = marcados.length > 0;
+    sec.hidden = !visible;
+    const conArea = marcados.some(t => TIPOS_CON_AREA.includes(t));
+    const bloque = document.getElementById('vegArea');
+    if (bloque) bloque.hidden = !conArea;
+    // Con el área arriba, el campo de hectáreas de la sección 6 pasa a ser solo lectura (una sola fuente).
+    const fHa = document.getElementById('f_hectareas');
+    const ayuda = document.getElementById('ayudaHectareas');
+    if (fHa) {
+      fHa.readOnly = visible && conArea;
+      if (ayuda) ayuda.textContent = (visible && conArea)
+        ? 'Se calcula en Clasificación → Área afectada. Cámbiela allí.'
+        : 'Solo si fue incendio forestal o similar.';
+    }
+    if (visible && conArea) {
+      const inp = document.getElementById('f_veg_area');
+      if (inp && !inp.value && fHa && Number(fHa.value) > 0) {
+        this._vegUnidadSel = 'ha';
+        inp.value = String(Number(fHa.value)).replace('.', ',');
+      }
+    }
+    if (visible) { this._vegPintarGuia(); this._vegPintarArea(); }
+  },
+
+  _vegResponder(btn) {
+    if (!btn) return;
+    const q = btn.getAttribute('data-q'), v = btn.getAttribute('data-v');
+    if (!['material', 'control', 'permiso', 'viviendas'].includes(q)) return;
+    const e = this._veg;
+    e[q] = v;
+    // Cambiar una respuesta borra las que dependían de ella.
+    if (q === 'material') { e.control = ''; e.permiso = ''; e.viviendas = ''; }
+    if (q === 'control') { e.permiso = ''; e.viviendas = ''; }
+    this._vegPintarGuia();
+  },
+
+  _vegPintarGuia() {
+    const e = this._veg;
+    const mostrar = (id, si) => { const el = document.getElementById(id); if (el) el.hidden = !si; };
+    mostrar('vegQ2', e.material === 'veg');
+    mostrar('vegQ3a', e.material === 'veg' && e.control === 'si');
+    mostrar('vegQ3b', e.material === 'veg' && e.control === 'no');
+    document.querySelectorAll('#secVegetal [data-q]').forEach(b => {
+      b.setAttribute('aria-pressed', e[b.getAttribute('data-q')] === b.getAttribute('data-v') ? 'true' : 'false');
+    });
+    const caja = document.getElementById('vegVeredicto');
+    if (!caja) return;
+    const ha = Number((document.getElementById('f_hectareas') || {}).value) || 0;
+    const v = this._vegVeredicto(e, ha);
+    if (!v) { caja.hidden = true; caja.innerHTML = ''; return; }
+    const marcados = this._vegMarcados();
+    const coincide = marcados.length === 1 && marcados[0] === v.tipo;
+    const otros = marcados.filter(t => t !== v.tipo);
+    caja.hidden = false;
+    caja.innerHTML =
+      '<div class="veg-v-titulo">Corresponde a</div>'
+      + '<div class="veg-v-tipo">' + this._esc(v.tipo) + '</div>'
+      + '<p class="veg-v-porque">' + this._esc(v.porque) + '</p>'
+      + '<p class="veg-v-rue">En el RUE: <b>' + this._esc(v.rue) + '</b></p>'
+      + v.notas.map(n => '<p class="veg-v-nota">' + this._esc(n) + '</p>').join('')
+      + (coincide
+        ? '<p class="veg-v-ok">Coincide con lo que marcó.</p>'
+        : (otros.length ? '<p class="veg-v-difiere">Usted marcó: ' + this._esc(otros.join(', ')) + '.</p>' : '')
+          + '<button type="button" class="veg-v-btn" data-tipo="' + this._esc(v.tipo) + '" onclick="app._vegUsar(this)">Marcar «' + this._esc(v.tipo) + '»</button>');
+  },
+
+  /* Deja marcado solo el tipo sugerido entre los de fuego en vegetación (los demás tipos no se tocan). */
+  _vegUsar(btn) {
+    const tipo = btn && btn.getAttribute('data-tipo');
+    if (!TIPOS_FUEGO_VEGETAL.includes(tipo)) return;
+    document.querySelectorAll('[data-grupo="clasificacion"]').forEach(c => {
+      if (TIPOS_FUEGO_VEGETAL.includes(c.value)) c.checked = (c.value === tipo);
+    });
+    this._actualizarSeccionVegetal();
+    try { this.actualizarProgreso(); } catch (e) {}
+    this.toast('Clasificación: ' + tipo, 'exito');
+  },
+
+  _vegUnidadSel: '',
+
+  _vegUnidadActual(lista) {
+    const l = lista || this._unidadesArea();
+    let id = this._vegUnidadSel;
+    if (!id) { try { id = localStorage.getItem('cbvi_unidad_area') || 'ha'; } catch (e) { id = 'ha'; } }
+    return l.find(u => u.id === id) || l[0];
+  },
+
+  _vegElegirUnidad(btn) {
+    const id = btn && btn.getAttribute('data-u');
+    const u = this._unidadesArea().find(x => x.id === id);
+    if (!u) return;
+    // Cambiar de unidad CONVIERTE el número escrito: el área real no cambia por tocar otro botón.
+    const inp = document.getElementById('f_veg_area');
+    const antes = this._vegUnidadActual();
+    const n = this._numeroCO(inp && inp.value);
+    if (inp && isFinite(n) && antes && antes.id !== u.id) {
+      const conv = Math.round((n * antes.m2 / u.m2) * 10000) / 10000;
+      inp.value = String(conv).replace('.', ',');
+    }
+    this._vegUnidadSel = u.id;
+    try { localStorage.setItem('cbvi_unidad_area', u.id); } catch (e) {}
+    this._vegPintarArea();
+  },
+
+  _vegAreaCambio() { this._vegPintarArea(true); },
+
+  _vegPintarArea(desdeInput) {
+    const cont = document.getElementById('vegUnidades');
+    if (!cont) return;
+    const lista = this._unidadesArea();
+    const actual = this._vegUnidadActual(lista);
+    cont.innerHTML = lista.map(u =>
+      '<button type="button" class="veg-unidad" data-u="' + this._esc(u.id) + '" aria-pressed="' + (u.id === actual.id) + '" onclick="app._vegElegirUnidad(this)">' + this._esc(u.nombre) + '</button>'
+    ).join('');
+    const inp = document.getElementById('f_veg_area');
+    const equiv = document.getElementById('vegEquiv');
+    const err = document.getElementById('vegAreaError');
+    const fHa = document.getElementById('f_hectareas');
+    const txt = inp ? inp.value : '';
+    const n = this._numeroCO(txt);
+    const valido = txt.trim() === '' || (isFinite(n) && n >= 0);
+    if (err) { err.hidden = valido; err.textContent = valido ? '' : 'Escriba solo el número, por ejemplo 2,5 o 1.500.'; }
+    if (inp) inp.setAttribute('aria-invalid', valido ? 'false' : 'true');
+    const m2 = (isFinite(n) && n > 0) ? n * actual.m2 : 0;
+    const ha = Math.round((m2 / 10000) * 10000) / 10000;
+    // Solo se escribe en f_hectareas cuando la persona escribió o cambió de unidad aquí: al cargar un
+    // reporte viejo la cifra guardada no se toca.
+    if (fHa && desdeInput !== undefined && valido) fHa.value = ha ? String(ha) : '0';
+    if (fHa && desdeInput === undefined && valido && txt.trim() !== '') fHa.value = ha ? String(ha) : '0';
+    if (equiv) {
+      if (!(m2 > 0)) { equiv.innerHTML = '<p class="veg-eq-vacio">Escriba el área y elija la unidad. Se guarda en hectáreas.</p>'; }
+      else {
+        equiv.innerHTML = '<p class="veg-eq-guarda">Se guarda: <b>' + this._esc(this._fmtCO(ha)) + ' ha</b></p>'
+          + '<dl class="veg-eq-lista">' + lista.filter(u => u.id !== 'ha').map(u =>
+            '<div><dt>' + this._esc(u.nombre) + '</dt><dd>' + this._esc(this._fmtCO(m2 / u.m2)) + '</dd></div>').join('') + '</dl>'
+          + (ha >= HA_LIMITE_QUEMA && this._vegMarcados().includes('Quema prohibida')
+            ? '<p class="veg-eq-aviso">Con 1 ha o más de vegetación afectada, el RUE ya no lo cuenta como quema prohibida sino como incendio forestal.</p>' : '')
+          + (ha > 0 && ha < HA_CONATO && this._vegMarcados().some(t => t === 'Incendio forestal' || t === 'Incendio de interfaz')
+            ? '<p class="veg-eq-info">Menos de 0,5 ha: el IDEAM lo llama conato.</p>' : '');
+      }
+    }
+    if (desdeInput !== undefined) this._vegPintarGuia();
+  },
+
+  /* Al cargar un reporte o limpiar el formulario: guía en blanco y área desde las hectáreas guardadas. */
+  _vegCargar(r) {
+    this._veg = { material: '', control: '', permiso: '', viviendas: '' };
+    const inp = document.getElementById('f_veg_area');
+    const ha = Number(r && r.hectareas) || 0;
+    if (inp) inp.value = ha > 0 ? String(ha).replace('.', ',') : '';
+    this._vegUnidadSel = ha > 0 ? 'ha' : '';
+    this._actualizarSeccionVegetal();
+  },
+
+  /* Avisos al guardar (no bloquean). Puro: lo prueba el guardián. */
+  _avisosVegetacion(r) {
+    const tipos = (r && Array.isArray(r.clasificacion) ? r.clasificacion : []).filter(t => TIPOS_FUEGO_VEGETAL.includes(t));
+    const avisos = [];
+    if (tipos.length > 1) avisos.push('Marcó ' + tipos.join(', ') + '. Es un solo evento: deje solo el que corresponde (use la guía de la sección 2).');
+    const ha = Number(r && r.hectareas) || 0;
+    if (tipos.some(t => TIPOS_CON_AREA.includes(t)) && !(ha > 0)) avisos.push('No anotó el área afectada. El RUE la pide en hectáreas.');
+    if (tipos.includes('Quema prohibida') && ha >= HA_LIMITE_QUEMA) avisos.push('Afectó ' + this._fmtCO(ha) + ' ha: con 1 ha o más el RUE lo cuenta como incendio forestal, no como quema prohibida.');
+    return avisos;
+  },
+
+  async _confirmarAvisosVegetacion(r) {
+    let avisos = [];
+    try { avisos = this._avisosVegetacion(r); } catch (e) { return true; }
+    if (!avisos.length) return true;
+    const seguir = await this._confirmarAsync(
+      '⚠️ <b>Revise la clasificación del fuego:</b><br><br>'
+      + avisos.map(a => '• ' + this._esc(a)).join('<br>'),
+      'Guardar así', 'Corregir');
+    if (seguir) return true;
+    const sec = document.getElementById('secVegetal');
+    const caja = sec && sec.closest('.seccion-form');
+    if (caja && caja.classList.contains('colapsada')) caja.classList.remove('colapsada');
+    if (sec && !sec.hidden) { try { sec.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {} }
+    return false;
+  },
+
+  /* ── Panel Admin: unidades de área ── */
+  _pintarUnidadesAdmin() {
+    const cont = document.getElementById('listaUnidadesArea');
+    if (!cont) return;
+    const lista = this._unidadesArea(true);
+    const fijas = lista.filter(u => u.fija).length;
+    cont.innerHTML = lista.map((u, i) => (i === fijas ? '<div class="ua-encabezado" aria-hidden="true"><span>Ver</span><span>Nombre</span><span>m² de una</span><span></span></div>' : '') + (u.fija
+      ? '<div class="ua-fila ua-fija"><span class="ua-nombre">' + this._esc(u.nombre) + '</span><span class="ua-m2">' + this._esc(this._fmtCO(u.m2)) + ' m²</span><span class="ua-nota">Fija</span></div>'
+      : '<div class="ua-fila" data-i="' + i + '">'
+        + '<label class="ua-activa"><input type="checkbox" ' + (u.activa ? 'checked' : '') + ' aria-label="Mostrar ' + this._esc(u.nombre) + '"></label>'
+        + '<input type="text" class="ua-in-nombre" maxlength="24" value="' + this._esc(u.nombre) + '" aria-label="Nombre de la unidad">'
+        + '<input type="text" inputmode="decimal" class="ua-in-m2" value="' + this._esc(String(u.m2).replace('.', ',')) + '" aria-label="Metros cuadrados de una ' + this._esc(u.nombre) + '">'
+        + '<input type="hidden" class="ua-id" value="' + this._esc(u.id) + '">'
+        + '<button type="button" class="ua-quitar" onclick="this.closest(\'.ua-fila\').remove()" aria-label="Quitar ' + this._esc(u.nombre) + '"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>'
+        + '</div>')).join('');
+  },
+
+  agregarUnidadAreaAdmin() {
+    const cont = document.getElementById('listaUnidadesArea');
+    if (!cont) return;
+    if (cont.querySelectorAll('.ua-fila').length >= 12) { this.toast('Máximo 12 unidades.', 'error'); return; }
+    const fila = document.createElement('div');
+    fila.className = 'ua-fila';
+    fila.innerHTML = '<label class="ua-activa"><input type="checkbox" checked aria-label="Mostrar unidad nueva"></label>'
+      + '<input type="text" class="ua-in-nombre" maxlength="24" placeholder="Nombre" aria-label="Nombre de la unidad">'
+      + '<input type="text" inputmode="decimal" class="ua-in-m2" placeholder="m² de una" aria-label="Metros cuadrados de una unidad">'
+      + '<input type="hidden" class="ua-id" value="">'
+      + '<button type="button" class="ua-quitar" onclick="this.closest(\'.ua-fila\').remove()" aria-label="Quitar unidad"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>';
+    cont.appendChild(fila);
+    const n = fila.querySelector('.ua-in-nombre'); if (n) n.focus();
+  },
+
+  async guardarUnidadesAreaAdmin(btn) {
+    return this._conBloqueo(btn, 'Guardando...', async () => {
+      const filas = Array.from(document.querySelectorAll('#listaUnidadesArea .ua-fila:not(.ua-fija)'));
+      const unidades = [];
+      for (const f of filas) {
+        const nombre = (f.querySelector('.ua-in-nombre') || {}).value || '';
+        const m2 = this._numeroCO((f.querySelector('.ua-in-m2') || {}).value);
+        if (!nombre.trim() && !(m2 > 0)) continue;                 // fila vacía: se ignora
+        if (!nombre.trim() || !(m2 > 0)) { this.toast('Cada unidad necesita nombre y metros cuadrados mayores que cero.', 'error'); return; }
+        let id = (f.querySelector('.ua-id') || {}).value || '';
+        if (!id) id = nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20);
+        unidades.push({ id: id, nombre: nombre.trim(), m2: m2, activa: !!(f.querySelector('.ua-activa input') || {}).checked });
+      }
+      try {
+        const r = await fetch(URL_BACKEND, {
+          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ accion: 'guardarUnidadesArea', unidades: unidades, adminEmail: this.usuario && this.usuario.email })
+        });
+        const d = await r.json();
+        if (!d.ok) { this.toast(d.error || 'No se pudo guardar.', 'error'); return; }
+        this._aplicarUnidadesArea(d.unidades);
+        this._pintarUnidadesAdmin();
+        this.toast('✅ Unidades guardadas. Los teléfonos las reciben al abrir la app con señal.', 'exito');
+      } catch (e) { this.toast('Sin conexión: no se pudieron guardar las unidades.', 'error'); }
+    });
   },
 
   /* v6.38: marca un campo obligatorio vacío (rojo + sacudida) y limpia la marca en
@@ -9414,6 +9810,9 @@ ${anexo}`;
     'Incendio de interfaz': 'clas-incendio-interfaz',
     'Incendio vehicular': 'clas-incendio-vehicular',
     'Incendio en red eléctrica': 'clas-red-electrica',
+    'Quema prohibida': 'clas-quema',                       // v6.77
+    'Quema controlada': 'clas-quema-controlada',           // v6.77
+    'Quema de basura o llantas': 'clas-quema-residuos',    // v6.77
     'Rescate vehicular': 'clas-rescate-vehicular',
     'Rescate en altura': 'clas-rescate-altura',
     'Rescate acuático': 'clas-rescate-acuatico',
@@ -9444,6 +9843,10 @@ ${anexo}`;
     { tipo: 'Incendio de interfaz',              color: '#bf360c', emoji: '🔥', etiqueta: 'Incendio de interfaz' },
     { tipo: 'Incendio en red eléctrica',         color: '#f57f17', emoji: '⚡', etiqueta: 'Red eléctrica' },
     { tipo: 'Incendio vehicular',                color: '#e65100', emoji: '🔥', etiqueta: 'Incendio' },
+    // v6.77: quemas con color propio — no son incendios y en el mapa no deben parecerlo.
+    { tipo: 'Quema prohibida',                   color: '#8d4a1f', emoji: '🔥', etiqueta: 'Quema prohibida' },
+    { tipo: 'Quema controlada',                  color: '#9e7a3a', emoji: '🔥', etiqueta: 'Quema controlada' },
+    { tipo: 'Quema de basura o llantas',         color: '#5d4037', emoji: '🔥', etiqueta: 'Quema de basura o llantas' },
     { tipo: 'Búsqueda y rescate',                color: '#4527a0', emoji: '🔦', etiqueta: 'Búsqueda y rescate' },
     { tipo: 'Rescate vehicular',                 color: '#1565c0', emoji: '🚗', etiqueta: 'Rescate vehicular' },
     { tipo: 'Rescate en altura',                 color: '#6a1b9a', emoji: '🧗', etiqueta: 'Rescate en altura' },

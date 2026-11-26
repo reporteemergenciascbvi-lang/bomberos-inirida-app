@@ -1,4 +1,5 @@
-/* Service Worker v6.76 - CBVI Reportes
+/* Service Worker v6.77 - CBVI Reportes
+   v6.77: quemas como tipos propios, guía para clasificar fuego en vegetación y área en varias unidades.
    v6.76: con señal débil la app abre con lo guardado (espera la red 4 s una sola vez) y se
           actualiza por detrás.
    v6.75: aviso de horas en desorden en el reporte; fondo nuevo en el ingreso.
@@ -13,7 +14,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-76';
+const CACHE = 'bomberos-inirida-v6-77';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
