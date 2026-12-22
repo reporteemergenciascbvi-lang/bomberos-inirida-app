@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.87';
+const APP_VERSION = '6.88';
 const APP_VERSION_NOTAS = [
+  'v6.88: EDAN: registro RUFE por familia, con los datos de la vivienda, cultivos y animales, y la hoja lista para imprimir. Reportes repetidos: ya no salen solo por estar cerca; se comparan la hora, las salidas y llegadas, y los bomberos que fueron. Copia de seguridad: dice si ya quedó programada.',
   'v6.87: Mapas con foto satelital reciente, nombres de vías y vista de sitios. Actividades: se guardan solas como borrador, muestran cuánto duran y avisan si algo falta o ya se registró. EDAN: marca el punto en el mapa y revisa que las cifras cuadren. Sanciones: muestra cuántas horas quedan antes de registrar.',
   'v6.86: Víctimas: el total ya no se escribe, se cuenta solo con las personas que agregue. Recursos: un solo botón; si elige Personal solo pide los nombres de quienes llegaron por su cuenta. Posibles repetidos: estar cerca ya no basta, pesan más la hora, el relato y la persona afectada, y al comparar se ven las fotos de los dos.',
   'v6.85: Al enviar, una ventana dice si el reporte sigue subiendo, si ya se recibió o si quedó guardado sin señal, para no hacerlo dos veces. Daños va en tarjetas: se abre solo lo que aplica. El personal que llegó por su cuenta ya no se pide como vehículo. Los posibles repetidos se comparan por parejas y se ve en qué coinciden.',
@@ -4351,35 +4352,43 @@ const app = {
   _datosParecido(r) {
     const limpio = s => this._normFuerte(s).replace(/[^A-Z0-9]/g, '');
     const g = r.gps || {};
-    const t = String(this._isoADatetimeLocal(r.fechaLlamada) || '').slice(0, 16);
-    return { t: t ? Date.parse(t + ':00Z') : NaN, tipos: (r.clasificacion || []).filter(x => x !== 'Otra'), dir: limpio(r.direccion), barrio: limpio(r.barrio),
+    const ms = f => { const t = String(this._isoADatetimeLocal(f) || '').slice(0, 16); return t ? Date.parse(t + ':00Z') : NaN; };
+    const nombres = [].concat(r.participantes || [], r.comandanteIncidente || []);
+    (Array.isArray(r.recursos) ? r.recursos : []).forEach(x => nombres.push(...[].concat((x && x.responsable) || [], (x && x.personal) || [])));
+    return { t: ms(r.fechaLlamada), hs: [r.fechaSalida, r.fechaLlegada, r.fechaCierre].map(ms), tipos: (r.clasificacion || []).filter(x => x !== 'Otra'), dir: limpio(r.direccion), barrio: limpio(r.barrio),
       lat: g.lat == null ? NaN : Number(g.lat), lng: g.lng == null ? NaN : Number(g.lng),
+      bom: [...new Set(nombres.map(n => this._normFuerte(n).split(/[^A-Z0-9]+/).filter(Boolean).sort().join(' ')).filter(Boolean))],
       rel: [...new Set(this._normFuerte(r.narrativa).split(/[^A-Z0-9]+/).filter(p => p.length > 3))],
       afe: this._normFuerte(r.afectadoNombre).split(/[^A-Z0-9]+/).filter(p => p.length > 2 && ['SIN', 'IDENTIFICAR', 'IDENTIFICADO', 'NINGUNO', 'NINGUNA', 'APLICA', 'DESCONOCIDO', 'DESCONOCIDA', 'COMUNIDAD', 'GENERAL', 'ANONIMO', 'REGISTRA', 'LOS', 'DEL'].indexOf(p) === -1) };
   },
 
-  /* Pura. Devuelve por qué parecen el mismo incidente, o '' si no. Estar cerca NO basta: en un mismo sitio hay
-     emergencias distintas. Misma regla que _sonParecidos en Codigo.gs (la prueba compara las dos). */
+  /* Pura. ¿Fueron los mismos? Al menos 2 nombres iguales que sean el 60 % de la lista más corta, o el único de cada una. */
+  _mismaGente(a, b) {
+    const n = a.bom.filter(x => b.bom.indexOf(x) !== -1).length, menor = Math.min(a.bom.length, b.bom.length);
+    return n >= 2 ? n / menor >= 0.6 : n === 1 && Math.max(a.bom.length, b.bom.length) === 1;
+  },
+
+  /* Pura. Devuelve por qué parecen el mismo incidente, o '' si no. Mandan la hora y los bomberos: los mismos no pueden
+     estar en dos emergencias a la vez. Estar cerca NUNCA basta: solo cuenta si además la llamada fue a la misma hora
+     (30 minutos). Misma regla que _sonParecidos en Codigo.gs (la prueba compara las dos). */
   _sonParecidos(a, b) {
-    const horas = Math.abs(a.t - b.t) / 3600000;
-    if (!(horas <= 12)) return '';
+    const min = Math.abs(a.t - b.t) / 60000;
+    if (!(min <= 720)) return '';
     const comun = (x, y) => { const n = x.filter(p => y.indexOf(p) !== -1).length; return n ? n / (x.length + y.length - n) : 0; };
     const relato = Math.min(a.rel.length, b.rel.length) >= 5 ? comun(a.rel, b.rel) : 0;
     if (relato >= 0.9) return 'el relato es el mismo';
+    const gente = this._mismaGente(a, b);
+    if (gente && min <= 30) return 'fueron los mismos bomberos y la llamada fue a la misma hora';
     const mismoTipo = a.tipos.some(x => b.tipos.indexOf(x) !== -1);
+    const horas = a.hs.filter((h, i) => Math.abs(h - b.hs[i]) <= 300000).length;
+    if (horas >= 2 && (gente || mismoTipo)) return 'coinciden las horas de salida, llegada o cierre' + (gente ? ' y los bomberos' : '');
     const persona = comun(a.afe, b.afe);
-    if (persona >= 0.6 && Math.min(a.afe.length, b.afe.length) >= 2 && (mismoTipo || horas <= 2)) return 'es la misma persona afectada, el mismo día';
+    if (persona >= 0.6 && Math.min(a.afe.length, b.afe.length) >= 2 && (mismoTipo || min <= 120)) return 'es la misma persona afectada, el mismo día';
     if (a.afe.length && b.afe.length && !persona) return '';
     const mismaDir = a.dir.length >= 5 && a.dir === b.dir;
-    if (relato >= 0.6 && (mismaDir || horas <= 3)) return 'el relato es muy parecido';
+    if (relato >= 0.6 && (mismaDir || min <= 180)) return 'el relato es muy parecido';
     const metros = Math.sqrt(Math.pow((a.lat - b.lat) * 111320, 2) + Math.pow((a.lng - b.lng) * 111320 * Math.cos(a.lat * Math.PI / 180), 2));
-    if (mismoTipo) {
-      if (mismaDir && horas <= 2) return 'son del mismo tipo y en la misma dirección, con menos de 2 horas entre las llamadas';
-      if (metros <= 150 && horas <= 1) return 'son del mismo tipo y en el mismo punto, con menos de 1 hora entre las llamadas';
-      if (a.barrio.length >= 3 && a.barrio === b.barrio && horas <= 0.5) return 'son del mismo tipo y del mismo barrio, casi a la misma hora';
-      return '';
-    }
-    return horas <= 0.5 && (mismaDir || metros <= 150) ? 'fueron en el mismo lugar, casi a la misma hora' : '';
+    return min <= 30 && (mismaDir || (mismoTipo && metros <= 150)) ? 'fueron a la misma hora y en el mismo lugar' : '';
   },
 
   async _buscarParecidos(r) {
@@ -4398,7 +4407,8 @@ const app = {
         const resp = await fetch(URL_BACKEND, {
           method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: corte.signal,
           body: JSON.stringify({ accion: 'buscarReporteParecido', token: this.config.token || '', id: r.id, fechaLlamada: r.fechaLlamada, clasificacion: r.clasificacion,
-            direccion: r.direccion, barrio: r.barrio, narrativa: r.narrativa, afectadoNombre: r.afectadoNombre, gps: r.gps ? { lat: r.gps.lat, lng: r.gps.lng } : null })
+            direccion: r.direccion, barrio: r.barrio, narrativa: r.narrativa, afectadoNombre: r.afectadoNombre, fechaSalida: r.fechaSalida, fechaLlegada: r.fechaLlegada, fechaCierre: r.fechaCierre,
+            bomberos: this._datosParecido(r).bom, gps: r.gps ? { lat: r.gps.lat, lng: r.gps.lng } : null })
         });
         const d = await resp.json();
         if (d && d.ok && Array.isArray(d.parecidos)) d.parecidos.forEach(x => {
@@ -5602,15 +5612,15 @@ const app = {
     return pares;
   },
 
-  /* Pura. Segundo nivel, menos seguro: mismo tipo y mismo sitio con menos de 12 horas, sin que el relato ni la
-     persona lo confirmen. Se muestra aparte y solo si el administrador lo pide. */
+  /* Pura. Segundo nivel, menos seguro: mismo tipo y, además, la misma hora o los mismos bomberos. El lugar no cuenta
+     aquí: muchos reportes comparten sitio sin ser el mismo. Se muestra aparte y solo si el administrador lo pide. */
   _quizaRepetidos(a, b) {
-    if (!(Math.abs(a.t - b.t) / 3600000 <= 12) || this._sonParecidos(a, b)) return '';
+    const min = Math.abs(a.t - b.t) / 60000;
+    if (!(min <= 120) || this._sonParecidos(a, b)) return '';
     if (!a.tipos.some(x => b.tipos.indexOf(x) !== -1)) return '';
     if (a.afe.length && b.afe.length && !a.afe.some(p => b.afe.indexOf(p) !== -1)) return '';
-    const metros = Math.sqrt(Math.pow((a.lat - b.lat) * 111320, 2) + Math.pow((a.lng - b.lng) * 111320 * Math.cos(a.lat * Math.PI / 180), 2));
-    const donde = a.dir.length >= 5 && a.dir === b.dir ? 'en la misma dirección' : metros <= 300 ? 'a menos de 300 metros' : a.barrio.length >= 3 && a.barrio === b.barrio ? 'en el mismo barrio' : '';
-    return donde && 'son del mismo tipo y ' + donde + ', con menos de 12 horas entre las llamadas';
+    return this._mismaGente(a, b) ? 'son del mismo tipo y fueron los mismos bomberos, con menos de 2 horas entre las llamadas'
+      : min <= 30 ? 'son del mismo tipo y la llamada fue a la misma hora' : '';
   },
 
   /* Pura. Qué tienen igual y en qué cambian dos reportes parecidos. */
@@ -5619,12 +5629,15 @@ const app = {
     const hora = v => (this._isoADatetimeLocal(v) || '').replace('T', ' ');
     const min = Math.round(Math.abs(da.t - db.t) / 60000);
     const metros = Math.round(Math.sqrt(Math.pow((da.lat - db.lat) * 111320, 2) + Math.pow((da.lng - db.lng) * 111320 * Math.cos(da.lat * Math.PI / 180), 2)));
+    const iguales = da.bom.filter(n => db.bom.includes(n)), cerca = i => da.hs[i] === db.hs[i];
     const autor = x => String(x.operadorEmail || x.operador || '').trim().toLowerCase();
     const mismoAutor = !!autor(a) && autor(a) === autor(b);
     const victimas = x => [[x.heridos, 'heridos'], [x.muertos, 'fallecidos'], [x.desaparecidos, 'desaparecidos']].filter(v => +v[0] > 0).map(v => v[1] + ': ' + +v[0]).join(', ') || 'Ninguna';
     const corto = s => { const t = String(s || '').trim(); return t.length > 160 ? t.slice(0, 160) + '…' : t; };
     const filas = [
       ['Hora de la llamada', hora(a.fechaLlamada), hora(b.fechaLlamada)],
+      ['Salida', hora(a.fechaSalida), hora(b.fechaSalida), cerca(0)], ['Llegada', hora(a.fechaLlegada), hora(b.fechaLlegada), cerca(1)], ['Cierre', hora(a.fechaCierre), hora(b.fechaCierre), cerca(2)],
+      ['Bomberos que fueron', (a.participantes || []).join(', '), (b.participantes || []).join(', '), !!da.bom.length && da.bom.length === db.bom.length && iguales.length === da.bom.length],
       ['Cuándo se llenó', hora(a.fechaCreacion), hora(b.fechaCreacion)],
       ['Quién lo hizo', a.operador || a.operadorEmail, b.operador || b.operadorEmail, mismoAutor],
       ['Tipo', (a.clasificacion || []).join(', '), (b.clasificacion || []).join(', ')],
@@ -5636,6 +5649,7 @@ const app = {
     const igual = n => filas.some(f => f.n === n && f.igual);
     const comunes = da.tipos.filter(t => db.tipos.includes(t));
     const coinciden = [comunes.length ? 'tipo (' + comunes.join(', ') + ')' : '', igual('Dirección') ? 'dirección' : '', igual('Barrio') ? 'barrio' : '',
+      min <= 30 ? 'hora de la llamada' : '', iguales.length ? iguales.length + (iguales.length === 1 ? ' bombero' : ' bomberos') : '',
       igual('Relato') ? 'relato' : '', igual('Afectado') ? 'persona afectada' : '', mismoAutor ? 'quién lo hizo' : ''].filter(Boolean);
     const lapso = min < 1 ? 'Misma hora de llamada.' : min < 60 ? min + ' min de diferencia en la llamada.' : (min / 60).toFixed(1).replace('.', ',').replace(',0', '') + ' h de diferencia en la llamada.';
     const mapa = isNaN(metros) ? '' : ' En el mapa están a ' + (metros < 1000 ? metros + ' m.' : (metros / 1000).toFixed(1).replace('.', ',') + ' km.');
@@ -5688,11 +5702,11 @@ const app = {
     caja.hidden = !n && !quiza;
     caja.className = 'aviso-repetidos' + (n ? '' : ' suave');
     caja.innerHTML = caja.hidden ? '' : modo === 'quiza'
-      ? '<p>' + k(quiza) + ' por revisar, menos seguras</p><small>Coinciden en el tipo y el lugar, pero ni el relato ni la persona confirman que sea lo mismo. Pueden ser emergencias distintas: compare antes de eliminar.</small>' + boton('Ver todos los reportes', '')
+      ? '<p>' + k(quiza) + ' por revisar, menos seguras</p><small>Son del mismo tipo y coinciden en la hora o en los bomberos, pero nada más lo confirma. Pueden ser emergencias distintas: compare antes de eliminar.</small>' + boton('Ver todos los reportes', '')
       : (n ? '<p>' + n + ' reportes pueden estar repetidos, en ' + k(parejas) + '.</p>' : '<p>No hay reportes claramente repetidos.</p>')
         + (modo ? '<small>Compare las fotos y el relato. Conserve el más completo: lo eliminado no se recupera.</small>' + boton('Ver todos los reportes', '') : '')
         + (n && !modo ? boton('Comparar las parejas', 'claras') : '')
-        + (quiza && !modo ? '<small class="quiza">Hay ' + k(quiza) + ' menos seguras: mismo tipo y lugar, con menos de 12 horas.</small>' + boton('Revisar las menos seguras', 'quiza') : '');
+        + (quiza && !modo ? '<small class="quiza">Hay ' + k(quiza) + ' menos seguras: mismo tipo, y coincide la hora o los bomberos.</small>' + boton('Revisar las menos seguras', 'quiza') : '');
   },
 
   _verRepetidos(par, modo) {
@@ -5785,11 +5799,13 @@ const app = {
 
   /* Pura. d = respuesta de estadoRespaldo. */
   _htmlRespaldo(d, ahora) {
-    const horas = d.bien ? (ahora - d.bien) / 3600000 : Infinity, p = (t, mal) => '<p' + (mal ? ' class="mal"' : '') + '>' + this._esc(t) + '</p>';
+    const horas = d.bien ? (ahora - d.bien) / 3600000 : Infinity, recien = !!d.programada && ahora - d.programada < 36 * 3600000, p = (t, mal) => '<p' + (mal ? ' class="mal"' : '') + '>' + this._esc(t) + '</p>';
     const cuando = d.bien ? new Date(d.bien).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }).replace(/\.$/, '') : '';
     return p(!d.bien ? 'Todavía no hay ninguna copia.' : 'Última copia: ' + cuando + (horas > 48 ? '. Tiene más de 2 días.' : '.'), horas > 48)
       + (d.hojas ? p('Se comprobó contra la base: ' + d.hojas + ' hojas y ' + d.filas + ' filas.') : '')
-      + p(d.automatica ? 'La copia automática de cada día está activa.' : 'La copia automática de cada día no se ve activa. Pídale al administrador técnico que la active.', !d.automatica)
+      + p(d.automatica ? 'La copia automática de cada día está activa.' : recien ? 'La copia automática ya quedó programada. La primera se hace esta madrugada.'
+        : d.programada ? 'La copia automática se programó, pero no se ha hecho en los últimos 2 días. Avísele al administrador técnico.'
+        : 'La copia automática de cada día no se ve activa. Pídale al administrador técnico que la active.', !d.automatica && !recien)
       + (d.error ? p('El último intento falló: ' + d.error, true) : '');
   },
 
@@ -12291,7 +12307,7 @@ ${anexo}`;
       observaciones: '', elaboradoPor: u.nombreCompleto || u.nombre || '', cargo: u.grado || '',
       entidad: 'Cuerpo de Bomberos Voluntarios de Inírida',
       secciones: { zonas: [], secundarios: [], salud: [], vias: [], edificaciones: {}, telecom: {}, servicios: {}, transporte: {}, agro: {}, comercio: {} },
-      necesidades: [], personas: [], fotos: [],
+      necesidades: [], personas: [], hogares: [], fotos: [],
       emailRegistrador: u.email || '', creadoLocal: ahora, actualizadoLocal: ahora
     };
   },
@@ -12308,6 +12324,8 @@ ${anexo}`;
     if (!Array.isArray(o.necesidades)) o.necesidades = [];
     if (!Array.isArray(o.personas)) o.personas = [];
     o.personas = o.personas.map(p => this._edanNormalizarPersona(p));  // v6.68
+    o.hogares = (Array.isArray(o.hogares) ? o.hogares : []).filter(x => x && typeof x === 'object').map(x => this._edanNormalizarHogar(x));
+    this._edanAsegurarHogares(o);
     // v6.69: fotos. Del servidor llegan en secciones.fotos; en el teléfono viven en e.fotos.
     const fuente = Array.isArray(e && e.fotos) ? e.fotos : (Array.isArray(o.secciones.fotos) ? o.secciones.fotos : []);
     o.fotos = fuente.filter(x => x && (x.data || x.url)).slice(0, 12).map(x => {
@@ -12389,12 +12407,12 @@ ${anexo}`;
       return '<div class="edan-fila">'
         + '<div class="edan-fila-cab"><strong>' + esc(this._edanTitulo(e)) + '</strong><span class="edan-est ' + est[1] + '">' + esc(est[0]) + '</span></div>'
         + '<div class="edan-fila-sub">' + esc(lugar) + '</div>'
-        + '<div class="edan-fila-sub">' + esc(e.fecha || '') + (e.hora ? ' · ' + esc(e.hora) : '') + (admin && e.elaboradoPor ? ' · ' + esc(e.elaboradoPor) : '') + (nCenso ? ' · Censo: ' + nCenso + ' persona(s)' : '') + '</div>'
+        + '<div class="edan-fila-sub">' + esc(e.fecha || '') + (e.hora ? ' · ' + esc(e.hora) : '') + (admin && e.elaboradoPor ? ' · ' + esc(e.elaboradoPor) : '') + (nCenso ? ' · RUFE: ' + nCenso + ' persona(s)' : '') + '</div>'
         + (origen === 'local' && e.estado === 'borrador' && Number(e.rev) > 0 ? '<div class="edan-fila-aviso">Tiene cambios sin enviar: ábralo y toque "Guardar EDAN".</div>' : '')
         + '<div class="edan-fila-acc">'
         + '<button type="button" class="edan-btn-pri" data-id="' + id + '" onclick="app.abrirEDAN(decodeURIComponent(this.dataset.id))">Abrir</button>'
         + '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._imprimirEDAN(decodeURIComponent(this.dataset.id))">Imprimir</button>'
-        + (nCenso ? '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._imprimirCensoEDAN(decodeURIComponent(this.dataset.id))">Censo</button>' : '')
+        + (nCenso ? '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._imprimirCensoEDAN(decodeURIComponent(this.dataset.id), true)">RUFE</button>' : '')
         + (descartable ? '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._edanDescartarBorrador(decodeURIComponent(this.dataset.id))">Descartar</button>' : '')
         + (admin && !descartable ? '<button type="button" class="edan-btn-peligro" data-id="' + id + '" onclick="app.eliminarEDAN(decodeURIComponent(this.dataset.id), this)">Eliminar</button>' : '')
         + '</div></div>';
@@ -12407,6 +12425,7 @@ ${anexo}`;
     this._edanPaso = 1;
     this._edanSucio = false;
     this._edanPersonaAbierta = -1;
+    this._edanHogarAbierto = 0;
     this.irA('pantallaEDANForm');
   },
 
@@ -12428,10 +12447,11 @@ ${anexo}`;
       } catch (err) { this.toast('Error: ' + err.message, 'error'); return; }
     }
     if (e.censoFuera && navigator.onLine) {
-      try { e.personas = await this._edanTraerCenso(e.id); e.censoFuera = false; }
+      try { Object.assign(e, await this._edanTraerCenso(e.id)); e.censoFuera = false; }
       catch (err) { this.toast('No se pudo bajar el censo: ' + err.message + '. Puede editar lo demás.', 'error'); }
     }
     this._edanPersonaAbierta = -1;
+    this._edanHogarAbierto = 0;
     this._edan = this._edanNormalizar(e);
     this._edanPaso = 1;
     this._edanSucio = false;
@@ -12490,6 +12510,7 @@ ${anexo}`;
     this._edanLimpiar(e);
     // v6.68: el orden por familia fija el Nº del formato.
     e.personas.sort((a, b) => (this._edanNumero(a.familia) || 1) - (this._edanNumero(b.familia) || 1));
+    this._edanAsegurarHogares(e);
     if (e.personas.length && !(e.secciones && e.secciones.avisoDatos)) {
       this.toast('Falta marcar que se informó al jefe de hogar sobre el uso de los datos (paso 8).', 'error');
       this._edanPersonaAbierta = -1;
@@ -12538,7 +12559,16 @@ ${anexo}`;
     const s = e.secciones || {}, conDatos = x => !!x && Object.keys(x).some(k => typeof x[k] === 'string' ? x[k].trim() : x[k]);
     ['zonas', 'secundarios', 'salud', 'vias'].forEach(k => { if (Array.isArray(s[k])) s[k] = s[k].filter(conDatos); });
     e.necesidades = (e.necesidades || []).filter(conDatos);
-    e.personas = (e.personas || []).filter(p => p && (String(p.nombres || '').trim() || String(p.apellidos || '').trim() || String(p.numDoc || '').trim()));
+    (e.hogares || []).forEach(x => ['cultivos', 'animales'].forEach(k => { x[k] = x[k].filter(conDatos); }));
+    e.personas = this._edanPersonasUtiles(e);
+  },
+
+  /* Sin las personas que nunca se llenaron. Si una familia ya tiene datos de su vivienda pero ningún nombre, se conserva
+     un renglón: borrarlo borraría también la vivienda. Revisión avisa que falta el nombre. */
+  _edanPersonasUtiles(e) {
+    const con = p => !!p && ['nombres', 'apellidos', 'numDoc'].some(k => String(p[k] || '').trim()), fam = p => this._edanNumero(p && p.familia) || 1;
+    const listas = new Set((e.personas || []).filter(con).map(fam)), conVivienda = f => (e.hogares || []).some(x => x.familia === f && this._edanHogarConDatos(x));
+    return (e.personas || []).filter(p => { if (con(p)) return true; if (!p || listas.has(fam(p)) || !conVivienda(fam(p))) return false; listas.add(fam(p)); return true; });
   },
 
   /* Otro EDAN del mismo día, evento y sector. Solo se busca al enviar uno nuevo; si algo falla, no detiene el envío. */
@@ -12580,6 +12610,21 @@ ${anexo}`;
     const viv = this._edanSumaZonas(e, 'viviendas');
     if (viv && !(n(e.vivUrbAveriadas) + n(e.vivUrbDestruidas) + n(e.vivRurAveriadas) + n(e.vivRurDestruidas))) a(4, 'Las zonas suman ' + viv + ' viviendas y no anotó ninguna averiada ni destruida.');
     this._EDAN_CAT.servicios.forEach(([k, t]) => { const x = (s.servicios || {})[k]; if (x && x.estado === 'Sin daño' && (n(x.familiasSin) || n(x.personasSin))) a(5, t + ' dice "Sin daño" pero hay gente sin servicio.'); });
+    const docs = {};
+    censo.forEach(p => { const d = String((p && p.numDoc) || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase(); if (d) docs[d] = (docs[d] || 0) + 1; });
+    Object.keys(docs).filter(d => docs[d] > 1).forEach(d => a(8, 'El documento ' + d + ' está en ' + docs[d] + ' personas.'));
+    if (censo.some(p => p && p.fechaNac && this._edanEdad(p.fechaNac, hoy) === '')) a(8, 'Hay una fecha de nacimiento que no puede ser.');
+    const casas = {};
+    (censo.length ? this._edanFamilias(censo) : []).forEach(f => {
+      const gente = f.idx.map(i => censo[i]), jefes = gente.filter(p => p.parentesco === 'Jefe de hogar').length, x = (e.hogares || []).find(y => y.familia === f.familia) || {};
+      if (!gente.some(p => hay(p.nombres) || hay(p.apellidos))) a(8, 'La familia ' + f.familia + ' no tiene el nombre de nadie.');
+      else if (jefes !== 1) a(8, 'La familia ' + f.familia + (jefes ? ' tiene ' + jefes + ' jefes de hogar: debe ser uno.' : ' no tiene jefe de hogar.'));
+      const falta = [['zona', 'si es urbano o rural'], ['tipoBien', 'el tipo de bien'], ['estado', 'el estado'], ['tenencia', 'la tenencia']].filter(c => !hay(x[c[0]])).map(c => c[1]);
+      if (falta.length) a(8, 'Vivienda de la familia ' + f.familia + ': falta ' + falta.join(', ') + '.');
+      const campo = x.tipoBien === 'Vivienda' && { 'URBANO Averiado': 'vivUrbAveriadas', 'URBANO Destruido': 'vivUrbDestruidas', 'RURAL Averiado': 'vivRurAveriadas', 'RURAL Destruido': 'vivRurDestruidas' }[x.zona + ' ' + x.estado];
+      if (campo) (casas[campo] = casas[campo] || new Set()).add(hay(x.direccion) ? this._normFuerte(x.sector + ' ' + x.direccion) : f.familia);   // dos familias en la misma casa cuentan una vez
+    });
+    Object.keys(casas).forEach(c => { if (casas[c].size > n(e[c])) a(4, 'Viviendas ' + (c.indexOf('Urb') > 0 ? 'urbanas ' : 'rurales ') + (/Averiadas$/.test(c) ? 'averiadas' : 'destruidas') + ': en las familias hay ' + casas[c].size + ' y en el paso 4 hay ' + n(e[c]) + '.', c, casas[c].size); });
     (e.necesidades || []).forEach(x => {
       if (hay(x.necesidad) && !n(x.cantidad)) a(7, 'Falta la cantidad de: ' + x.necesidad + '.');
       if (!hay(x.necesidad) && (hay(x.sector) || n(x.cantidad))) a(7, 'Hay una necesidad sin decir qué se necesita.');
@@ -12610,7 +12655,7 @@ ${anexo}`;
     const CAMPOS = ['id', 'rev', 'fecha', 'hora', 'tipoEvento', 'eventoOtro', 'departamento', 'municipio', 'sector', 'direccion', 'referencia', 'gps',
       'consecutivoIncidente', 'descripcion', 'magnitud', 'heridos', 'muertos', 'desaparecidos', 'familiasAfectadas', 'personasAfectadas',
       'vivUrbAveriadas', 'vivUrbDestruidas', 'vivRurAveriadas', 'vivRurDestruidas', 'observaciones', 'elaboradoPor', 'cargo', 'entidad',
-      'secciones', 'necesidades', 'personas', 'fotos'];
+      'secciones', 'necesidades', 'personas', 'hogares', 'fotos'];
     const o = {};
     CAMPOS.forEach(k => { if (e[k] !== undefined) o[k] = e[k]; });
     return JSON.parse(JSON.stringify(o));
@@ -12626,7 +12671,7 @@ ${anexo}`;
       const edan = this._edanParaEnvio(e);
       // v6.68: guardarEDAN REEMPLAZA el censo. Si aquí no está (se borró tras un envío), se baja antes.
       if (e.censoFuera) {
-        try { edan.personas = await this._edanTraerCenso(e.id); }
+        try { const c = await this._edanTraerCenso(e.id); edan.personas = c.personas; if (c.hogares) edan.hogares = c.hogares; else delete edan.hogares; }
         catch (x) { console.warn('censo:', x); return false; }  // sin censo confirmado no se envía
       }
       const resp = await fetch(URL_BACKEND, {
@@ -12645,7 +12690,9 @@ ${anexo}`;
       // Solo se marca enviado si nadie lo cambió mientras viajaba (mismo rev, sigue pendiente).
       const actual = await DB.obtenerEDAN(e.id);
       if (actual && actual.estado === 'pendiente' && Number(actual.rev) === Number(edan.rev)) {
-        actual.estado = 'enviado';
+        // Servidor sin actualizar: guardó todo menos las viviendas. No se borra nada de aquí y se vuelve a mandar después.
+        const sinRufe = (edan.hogares || []).length > 0 && data.rufe !== true;
+        actual.estado = sinRufe ? 'pendiente' : 'enviado';
         actual.enviadoLocal = new Date().toISOString();
         // v6.68 (D4): enviado y confirmado → el censo se borra del teléfono (celular de guardia compartido).
         // v6.69: las fotos subidas pasan a ser URL de Drive (se libera el teléfono); las que
@@ -12654,9 +12701,16 @@ ${anexo}`;
           actual.fotos = actual.fotos.map((ft, i) => (data.fotos[i] ? { seccion: ft.seccion, nota: ft.nota || '', url: data.fotos[i] } : ft));
         }
         if (Number(data.fotosFallidas) > 0) this.toast('⚠️ ' + data.fotosFallidas + ' foto(s) del EDAN no se pudieron guardar en Drive. Ábralo y toque "Guardar EDAN" para reintentar.', 'error');
+        if (sinRufe) {
+          actual.rev = Number(actual.rev) + 1;
+          await DB.guardarEDAN(actual);
+          this._rechazoEDAN = 'Falta actualizar el servidor para recibir los datos de vivienda de las familias.';
+          if (!this._avisoEnvio) this.toast(this._rechazoEDAN + ' El EDAN queda pendiente.', 'error');
+          return false;
+        }
         actual.numPersonas = (edan.personas || []).length;
         actual.censoFuera = actual.numPersonas > 0;
-        actual.personas = [];
+        actual.personas = []; actual.hogares = [];
         await DB.guardarEDAN(actual);
       }
       return true;
@@ -12707,7 +12761,7 @@ ${anexo}`;
   },
 
   // ── Formulario por pasos ──
-  _EDAN_PASOS: ['Datos generales', 'Evento', 'Afectación humana', 'Vivienda y edificaciones', 'Líneas vitales', 'Sector productivo', 'Necesidades', 'Censo', 'Revisión'],
+  _EDAN_PASOS: ['Datos generales', 'Evento', 'Afectación humana', 'Vivienda y edificaciones', 'Líneas vitales', 'Sector productivo', 'Necesidades', 'Familias (RUFE)', 'Revisión'],
 
   _edanIrPaso(n) {
     if (!this._edan) return;
@@ -12743,6 +12797,12 @@ ${anexo}`;
       else v = el.value;
       this._edanSet(el.dataset.edan, v);
       this._edanTocado();
+      const nac = /^personas\.(\d+)\.fechaNac$/.exec(el.dataset.edan);
+      if (nac) {   // la edad sale de la fecha de nacimiento
+        const edad = this._edanEdad(v, this._edan.fecha || this._edanHoy().fecha), casilla = c.querySelector('[data-edan="personas.' + nac[1] + '.edad"]');
+        if (edad !== '') this._edanSet('personas.' + nac[1] + '.edad', edad);
+        if (casilla) { if (edad !== '') casilla.value = edad; casilla.readOnly = edad !== ''; }
+      }
       if (el.dataset.edan === 'tipoEvento') {
         const w = document.getElementById('edanEventoOtroWrap');
         if (w) w.style.display = v === 'Otro' ? '' : 'none';
@@ -12827,7 +12887,7 @@ ${anexo}`;
       this._edanElegirIncidente();
     } else if (acc === 'paso') {
       this._edanIrPaso(Number(b.dataset.paso));
-    } else if (['familia', 'personaFam', 'persona', 'personaCerrar', 'quitarPersona', 'imprimirCenso', 'csvCenso'].indexOf(acc) !== -1) {
+    } else if (['familia', 'personaFam', 'persona', 'personaCerrar', 'quitarPersona', 'imprimirCenso', 'csvCenso', 'hogar', 'hogarCerrar', 'filaHogar', 'quitarFilaHogar', 'imprimirRufe'].indexOf(acc) !== -1) {
       this._edanAccionCenso(b, acc);
     } else if (acc === 'quitarFoto') {
       this._edanQuitarFoto(Number(b.dataset.i));
@@ -13105,11 +13165,12 @@ ${anexo}`;
         + fila('Líneas vitales evaluadas', lv + ' de ' + (C.servicios.length + C.telecom.length + C.transporte.length), 5)
         + fila('Fotos', String((e.fotos || []).length) + ' de 12', 2)
         + fila('Necesidades', String((e.necesidades || []).length), 7)
-        + fila('Censo', e.censoFuera ? (Number(e.numPersonas) || 0) + ' personas (en el servidor)' : this._edanFamilias(e.personas).length + ' familias · ' + (e.personas || []).length + ' personas', 8));
+        + fila('Familias (RUFE)', e.censoFuera ? (Number(e.numPersonas) || 0) + ' personas (en el servidor)' : this._edanFamilias(e.personas).length + ' familias · ' + (e.personas || []).length + ' personas', 8));
       h += card('Observaciones', this._eArea('observaciones', 'Observaciones', '', 4000));
       h += '<p class="edan-ayuda">Al guardar, el EDAN queda en el teléfono y se envía apenas haya señal. La app no reemplaza el visto bueno del CMGRD: imprímalo y entréguelo para firmas.</p>'
         + '<button type="button" class="edan-btn-agregar" data-edan-accion="imprimir">Imprimir consolidado</button>'
-        + (((e.personas || []).length || (e.censoFuera && Number(e.numPersonas))) ? '<button type="button" class="edan-btn-agregar" data-edan-accion="imprimirCenso">Imprimir censo (13 por hoja)</button>'
+        + (((e.personas || []).length || (e.censoFuera && Number(e.numPersonas))) ? '<button type="button" class="edan-btn-agregar" data-edan-accion="imprimirRufe">Imprimir RUFE (una hoja por familia)</button>'
+          + '<button type="button" class="edan-btn-agregar" data-edan-accion="imprimirCenso">Imprimir lista de personas (13 por hoja)</button>'
           + '<button type="button" class="edan-btn-agregar" data-edan-accion="csvCenso">Exportar censo a CSV</button>' : '');
     }
     cuerpo.innerHTML = h;
@@ -13130,11 +13191,22 @@ ${anexo}`;
   _edanPersonaAbierta: -1,
 
   _EDAN_CENSO: {
-    // v6.69: listas del FR-1703-SMD-08 oficial (mismo orden y códigos 1, 2, 3…), + PPT/PEP por la frontera.
-    tiposDoc: [['RC', '1 · Registro civil'], ['TI', '2 · Tarjeta de identidad'], ['CC', '3 · Cédula de ciudadanía'], ['CE', '4 · Cédula de extranjería'],
-      ['IND', '5 · Indocumentado'], ['NSNR', '6 · No sabe / no responde'], ['PPT', 'PPT · Permiso por protección temporal'], ['PEP', 'PEP · Permiso especial de permanencia']],
-    parentescos: ['Jefe de hogar', 'Esposo(a)', 'Hijo(a)', 'Primo(a)', 'Tío(a)', 'Nieto(a)', 'Suegro(a)', 'Yerno / Nuera', 'Otro'],
-    etnias: ['Afrocolombiano', 'Indígena', 'Gitano - Rom', 'Raizal', 'Otro', 'Sin información'],
+    // v6.88: listas y códigos del RUFE, FR-1703-SMD-69 versión 01. PPT y PEP se agregan por la frontera (en el RUFE son "10 · Otro").
+    // Los valores de versiones anteriores se conservan: _eSel los muestra y _edanCodigoRufe los traduce.
+    tiposDoc: [['RC', '1 · Registro civil'], ['TI', '2 · Tarjeta de identidad'], ['CC', '3 · Cédula de ciudadanía'], ['CE', '4 · Cédula de extranjería'], ['PA', '5 · Pasaporte'],
+      ['MSI', '6 · Menor sin identificación'], ['ASI', '7 · Adulto sin identidad'], ['NI', '8 · No informa'], ['NIT', '9 · NIT'], ['OTRO', '10 · Otro'],
+      ['PPT', '10 · PPT, permiso por protección temporal'], ['PEP', '10 · PEP, permiso especial de permanencia']],
+    parentescos: [['Jefe de hogar', '1 · Jefe(a) o cabeza del hogar'], ['Pareja / Esposo(a)', '2 · Pareja, esposo(a)'], ['Hijo(a) / Hijastro(a)', '3 · Hijo(a), hijastro(a)'], ['Abuelo(a)', '4 · Abuelo(a)'],
+      ['Sobrino(a)', '5 · Sobrino(a)'], ['Nieto(a)', '6 · Nieto(a)'], ['Tío(a)', '7 · Tío(a)'], ['Otro pariente', '8 · Otro pariente'], ['Padre / Madre / Suegro(a)', '9 · Padre, madre, suegro, suegra'],
+      ['Hermano(a) / Hermanastro(a)', '10 · Hermano(a), hermanastro(a)'], ['Yerno / Nuera', '11 · Yerno, nuera'], ['Cuñado(a)', '12 · Cuñado, cuñada'], ['Otro no pariente', '13 · Otro no pariente'],
+      ['Primo(a)', '14 · Primo(a)'], ['No informa', '15 · No informa']],
+    etnias: [['Indígena', '1 · Indígena'], ['Gitano - Rom', '2 · Gitano, ROM'], ['Raizal', '3 · Raizal'], ['Palenquero(a)', '4 · Palenquero(a)'],
+      ['Negro(a) / Afrocolombiano(a)', '5 · Negro(a), mulato(a), afrodescendiente, afrocolombiano(a)'], ['No aplica', '6 · No aplica']],
+    tenencia: ['Arrendatario', 'Ocupante', 'Poseedor', 'Propietario', 'No informa'],
+    estado: ['Habitable', 'No habitable', 'Destruido', 'No informa', 'Averiado'],
+    bien: ['Vivienda', 'Finca', 'Local comercial', 'Fábrica', 'Bodega', 'Lote', 'Centro de bienestar', 'Centro educativo / Escuela', 'Centro de bienestar / Adulto mayor', 'Hospital', 'Estadio',
+      'Iglesia / Institución religiosa', 'Alcaldía municipal', 'Estación de policía'],
+    unidades: ['Hectáreas', 'Fanegadas', 'Metros cuadrados', 'Unidades'],
     salud: ['Requiere asistencia médica', 'No requiere asistencia médica'],
     regimen: ['Contributivo', 'Subsidiado', 'Sin afiliación'],
     necesidades: [['aheAlim', 'Ayuda humanitaria alimentaria'], ['aheNoAlim', 'Ayuda humanitaria no alimentaria'], ['matRehab', 'Materiales para rehabilitar vivienda'], ['subArriendo', 'Subsidio de arriendo']]
@@ -13142,7 +13214,59 @@ ${anexo}`;
 
   _edanPersonaVacia(familia) {
     return { familia: familia || 1, nombres: '', apellidos: '', tipoDoc: '', numDoc: '', parentesco: '', genero: '', edad: '', etnia: '', estadoSalud: '',
-      regimenSalud: '', zona: '', propiedad: '', estadoInmueble: '', aheAlim: false, aheNoAlim: false, matRehab: false, subArriendo: false };
+      regimenSalud: '', zona: '', propiedad: '', estadoInmueble: '', aheAlim: false, aheNoAlim: false, matRehab: false, subArriendo: false, fechaNac: '', telefono: '' };
+  },
+
+  // ── v6.88: datos del bien de cada familia (RUFE). Van en e.hogares, uno por familia, con las mismas reglas de privacidad del censo. ──
+  _edanHogarAbierto: 0,
+  _edanHogarVacio(familia) {
+    return { familia: familia || 1, fechaRufe: '', zona: '', corregimiento: '', sector: '', direccion: '', alojamiento: '', tenencia: '', estado: '', tipoBien: '', cultivos: [], animales: [], observaciones: '' };
+  },
+  _edanNormalizarHogar(x) {
+    const o = Object.assign(this._edanHogarVacio(1), x);
+    o.familia = this._edanNumero(o.familia) || 1;
+    ['cultivos', 'animales'].forEach(k => { o[k] = (Array.isArray(o[k]) ? o[k] : []).filter(f => f && typeof f === 'object').slice(0, 4); });
+    return o;
+  },
+  // Algo propio de esa vivienda (zona, corregimiento, sector y fecha se copian de la familia anterior: no cuentan).
+  _edanHogarConDatos(x) { return ['direccion', 'alojamiento', 'tenencia', 'estado', 'tipoBien', 'observaciones'].some(k => String(x[k] || '').trim()) || x.cultivos.length > 0 || x.animales.length > 0; },
+
+  /* Una vivienda por familia: crea la que falte (con lo que ya decía el censo anterior), quita las de familias que ya no están y
+     pasa ubicación, tenencia y estado a las personas, que es donde los leen la lista -08, el CSV y la hoja EDAN_Personas. */
+  _edanAsegurarHogares(e) {
+    const TEN = { PROPIA: 'Propietario', ARRIENDO: 'Arrendatario' };
+    const EST = { HABITABLE: 'Habitable', 'SIN DAÑO': 'Habitable', 'NO HABITABLE': 'No habitable', DESTRUIDA: 'Destruido', DESTRUIDO: 'Destruido', AVERIADO: 'Averiado' };
+    const previos = Array.isArray(e.hogares) ? e.hogares : [];
+    e.hogares = this._edanFamilias(e.personas).map(f => {
+      const gente = f.idx.map(i => e.personas[i]);
+      let x = previos.find(y => y.familia === f.familia);
+      if (!x) {
+        const p = gente[0];
+        x = Object.assign(this._edanHogarVacio(f.familia), { fechaRufe: e.fecha || '', zona: p.zona || '', sector: e.sector || '', tenencia: TEN[p.propiedad] || '', estado: EST[p.estadoInmueble] || '' });
+      }
+      gente.forEach(p => {
+        if (x.zona) p.zona = x.zona;
+        if (x.tenencia && TEN[p.propiedad] !== x.tenencia) p.propiedad = { Propietario: 'PROPIA', Arrendatario: 'ARRIENDO' }[x.tenencia] || '';
+        if (x.estado && EST[p.estadoInmueble] !== x.estado) p.estadoInmueble = x.estado === 'No informa' ? '' : x.estado.toUpperCase();
+      });
+      return x;
+    });
+  },
+
+  // Años cumplidos el día indicado; '' si la fecha no sirve.
+  _edanEdad(nac, dia) {
+    const a = /^(\d{4})-(\d{2})-(\d{2})$/.exec(nac || ''), b = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dia || '');
+    if (!a || !b) return '';
+    const n = b[1] - a[1] - (b[2] + b[3] < a[2] + a[3] ? 1 : 0);
+    return n >= 0 && n <= 120 ? n : '';
+  },
+
+  // Código del formato para lo guardado, también con los nombres de versiones anteriores. '' = no tiene código: se imprime el texto.
+  _edanCodigoRufe(lista, v, edad) {
+    if (!v) return '';
+    const viejo = { 'Esposo(a)': 2, 'Hijo(a)': 3, 'Suegro(a)': 9, Afrocolombiano: 5, NSNR: 8, IND: edad !== '' && edad < 18 ? 6 : 7, SD: edad !== '' && edad < 18 ? 6 : 7 };
+    const o = this._EDAN_CENSO[lista].find(x => x[0] === v);
+    return o ? o[1].split(' · ')[0] : String(viejo[v] || '');
   },
 
   // Lo que llega del servidor ('SI'/'NO', familia numérica) se pasa al modelo del formulario.
@@ -13151,6 +13275,7 @@ ${anexo}`;
     o.familia = this._edanNumero(o.familia) || 1;
     ['aheAlim', 'aheNoAlim', 'matRehab', 'subArriendo'].forEach(k => { o[k] = (o[k] === true || o[k] === 'SI'); });
     o.edad = (o.edad === '' || o.edad == null || !isFinite(Number(o.edad))) ? '' : Math.max(0, Math.min(120, Math.floor(Number(o.edad))));
+    o.fechaNac = String(o.fechaNac || ''); o.telefono = String(o.telefono || '');
     delete o.item;
     return o;
   },
@@ -13158,16 +13283,20 @@ ${anexo}`;
   _edanQuitarCensoLocal(e) {
     const n = (e.personas || []).length;
     if (n) { e.numPersonas = n; e.censoFuera = true; }
-    e.personas = [];
+    e.personas = []; e.hogares = [];
     return e;
   },
 
-  // Censo completo desde el servidor. "No encontrado" = el EDAN ya no existe allá → sin censo.
+  // Personas y viviendas desde el servidor (sin hogares = servidor anterior al RUFE). "No encontrado" = el EDAN ya no existe allá → sin censo.
   async _edanTraerCenso(id) {
     const r = await fetch(URL_BACKEND, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ accion: 'obtenerEDAN', id }) });
     const d = await r.json();
-    if (d && d.ok === true && d.edan) return (Array.isArray(d.edan.personas) ? d.edan.personas : []).map(p => this._edanNormalizarPersona(p));
-    if (d && d.error === 'No encontrado') return [];
+    if (d && d.ok === true && d.edan) {
+      const c = { personas: (Array.isArray(d.edan.personas) ? d.edan.personas : []).map(p => this._edanNormalizarPersona(p)) };
+      if (Array.isArray(d.edan.hogares)) c.hogares = d.edan.hogares.map(x => this._edanNormalizarHogar(x));
+      return c;
+    }
+    if (d && d.error === 'No encontrado') return { personas: [], hogares: [] };
     throw new Error((d && d.error) || 'No se pudo descargar el censo');
   },
 
@@ -13188,63 +13317,92 @@ ${anexo}`;
   },
 
   _eEdad(ruta) {
-    const v = this._edanGet(ruta);
+    const v = this._edanGet(ruta), fija = !!this._edanGet(ruta.replace(/edad$/, 'fechaNac'));
     return '<div class="edan-campo"><label>Edad (años)</label><input type="text" inputmode="numeric" maxlength="3" data-tipo="edad" data-edan="' + ruta + '" value="'
-      + this._esc(v === '' || v == null ? '' : v) + '" placeholder="—"></div>';
+      + this._esc(v === '' || v == null ? '' : v) + '"' + (fija ? ' readonly' : '') + ' placeholder="—"></div>';
   },
 
   _edanEditorPersona(i) {
     const r = 'personas.' + i + '.'; const C = this._EDAN_CENSO;
     return '<div class="edan-persona-editor" id="edanPersonaEditor">'
       + '<div class="edan-2col">' + this._eTxt(r + 'nombres', 'Nombres', { max: 80 }) + this._eTxt(r + 'apellidos', 'Apellidos', { max: 80 }) + '</div>'
-      + '<div class="edan-2col">' + this._eSel(r + 'tipoDoc', 'Tipo de documento', C.tiposDoc) + this._eTxt(r + 'numDoc', 'Número de documento', { max: 20 }) + '</div>'
+      + '<div class="edan-2col">' + this._eSel(r + 'tipoDoc', 'Tipo de documento', C.tiposDoc) + this._eTxt(r + 'numDoc', 'N.º de documento', { max: 20 }) + '</div>'
       + this._eSel(r + 'parentesco', 'Parentesco con el jefe de hogar', C.parentescos)
-      + this._eSeg(r + 'genero', [['F', '', '', 'Femenino'], ['M', '', '', 'Masculino']], 'Género')
-      + this._eEdad(r + 'edad')
-      + this._eSel(r + 'etnia', 'Etnia (opcional)', C.etnias)
-      + '<div class="edan-2col">' + this._eSel(r + 'estadoSalud', 'Estado de salud (opcional)', C.salud) + this._eSel(r + 'regimenSalud', 'Afiliación a salud (opcional)', C.regimen) + '</div>'
-      + this._eSeg(r + 'zona', [['URBANO', '', '', 'Urbano'], ['RURAL', '', '', 'Rural']], 'Ubicación de la vivienda')
-      + this._eSeg(r + 'propiedad', [['PROPIA', '', '', 'Propia'], ['ARRIENDO', '', '', 'Arriendo']], 'Tenencia de la vivienda')
-      + this._eSeg(r + 'estadoInmueble', [['HABITABLE', '✓', 'e-ok', 'Habitable'], ['NO HABITABLE', '!', 'e-ave', 'No habitable'], ['DESTRUIDA', '✕', 'e-des', 'Destruida']], 'Estado del inmueble')
+      + this._eSeg(r + 'genero', [['F', '', '', 'Femenino'], ['M', '', '', 'Masculino'], ['T', '', '', 'Transgénero']], 'Identidad de género')
+      + '<div class="edan-2col">' + this._eTxt(r + 'fechaNac', 'Fecha de nacimiento', { tipo: 'date' }) + this._eEdad(r + 'edad') + '</div>'
+      + this._eTxt(r + 'telefono', 'Teléfono', { tipo: 'tel', max: 20 })
+      + this._eSel(r + 'etnia', 'Pertenencia étnica (opcional)', C.etnias)
+      + '<details class="edan-plegable"><summary>Salud y ayudas (opcional)</summary>'
+      + '<div class="edan-2col">' + this._eSel(r + 'estadoSalud', 'Estado de salud', C.salud) + this._eSel(r + 'regimenSalud', 'Afiliación a salud', C.regimen) + '</div>'
       + '<div class="edan-campo"><label>Necesita</label><div class="edan-checks edan-checks-1">' + C.necesidades.map(([k, t]) => '<label class="edan-check"><input type="checkbox" data-edan="' + r + k + '"'
-        + (this._edanGet(r + k) === true || this._edanGet(r + k) === 'SI' ? ' checked' : '') + '><span>' + this._esc(t) + '</span></label>').join('') + '</div></div>'
+        + (this._edanGet(r + k) === true || this._edanGet(r + k) === 'SI' ? ' checked' : '') + '><span>' + this._esc(t) + '</span></label>').join('') + '</div></div></details>'
       + '<button type="button" class="edan-btn-pri edan-listo" data-edan-accion="personaCerrar">Listo</button></div>';
+  },
+
+  _edanEditorHogar(k) {
+    const r = 'hogares.' + k + '.', C = this._EDAN_CENSO, x = this._edan.hogares[k];
+    const filas = (lista, titulo, campos, mas) => x[lista].map((_, i) => '<div class="edan-item"><div class="edan-item-cab"><strong>' + titulo + ' ' + (i + 1) + '</strong><button type="button" class="edan-quitar" data-edan-accion="quitarFilaHogar" data-k="' + k
+      + '" data-lista="' + lista + '" data-i="' + i + '">Quitar</button></div>' + campos(r + lista + '.' + i + '.') + '</div>').join('')
+      + (x[lista].length < 4 ? '<button type="button" class="edan-btn-agregar" data-edan-accion="filaHogar" data-k="' + k + '" data-lista="' + lista + '">+ ' + mas + '</button>' : '');
+    return '<div class="edan-persona-editor" id="edanHogarEditor">'
+      + this._eSel(r + 'tipoBien', 'Tipo de bien', C.bien)
+      + this._eSeg(r + 'estado', [['Habitable', '✓', 'e-ok'], ['Averiado', '▲', 'e-ave'], ['No habitable', '⊘', 'e-fds'], ['Destruido', '✕', 'e-des'], ['No informa', '?', '']], 'Estado del bien')
+      + this._eSel(r + 'tenencia', 'Forma de tenencia', C.tenencia)
+      + this._eSeg(r + 'zona', [['URBANO', '', '', 'Urbano'], ['RURAL', '', '', 'Rural']], 'Ubicación')
+      + this._eTxt(r + 'corregimiento', 'Corregimiento (si aplica)', { max: 120 }) + this._eTxt(r + 'sector', 'Vereda, sector o barrio', { max: 200 }) + this._eTxt(r + 'direccion', 'Dirección', { max: 300 })
+      + this._eSeg(r + 'alojamiento', [['HABITUAL', '', '', 'En su residencia'], ['EVACUADO', '', '', 'Evacuado fuera']], '¿Dónde se aloja ahora?')
+      + this._eTxt(r + 'fechaRufe', 'Fecha del registro', { tipo: 'date' })
+      + '<details class="edan-plegable"' + (x.cultivos.length || x.animales.length ? ' open' : '') + '><summary>Cultivos y animales perdidos (opcional)</summary>'
+      + filas('cultivos', 'Cultivo', q => this._eTxt(q + 'cultivo', 'Tipo de cultivo', { max: 80 }) + '<div class="edan-2col">' + this._eTxt(q + 'area', 'Área o cantidad', { max: 12 }) + this._eSel(q + 'unidad', 'Unidad', C.unidades) + '</div>', 'Agregar cultivo')
+      + filas('animales', 'Animales', q => '<div class="edan-2col">' + this._eTxt(q + 'especie', 'Especie', { max: 80 }) + this._eNum(q + 'cantidad', 'Cantidad') + '</div>', 'Agregar animales') + '</details>'
+      + this._eArea(r + 'observaciones', 'Observaciones de la familia', '', 450)
+      + '<button type="button" class="edan-btn-pri edan-listo" data-edan-accion="hogarCerrar">Listo</button></div>';
   },
 
   _edanRenderCenso() {
     const e = this._edan; const esc = v => this._esc(v);
     const aviso = !!e.secciones.avisoDatos;
-    let h = '<section class="edan-card"><h3>Tratamiento de datos</h3><p class="edan-ayuda edan-ayuda-top">Los datos del censo se usan solo para atender esta emergencia y se entregan al CMGRD. '
-      + 'Los protege la Ley 1581 de 2012: en la app solo los ven quien hizo el EDAN y el administrador, y se borran de este teléfono después del envío. Etnia y salud son opcionales.</p>'
+    let h = '<section class="edan-card"><h3>Tratamiento de datos</h3><p class="edan-ayuda edan-ayuda-top">Los datos del censo se usan solo para atender esta emergencia y se entregan al Consejo de Gestión del Riesgo y a la UNGRD. '
+      + 'Los protege la Ley 1581 de 2012: en la app solo los ven quien hizo el EDAN y el administrador, y se borran de este teléfono después del envío. Pertenencia étnica y salud son opcionales.</p>'
       + '<label class="edan-check edan-check-ancho"><input type="checkbox" data-edan="secciones.avisoDatos" data-rerender="1"' + (aviso ? ' checked' : '')
       + '><span>Se informó al jefe de hogar para qué se usan los datos</span></label></section>';
     if (e.censoFuera) {
       return h + '<section class="edan-card"><h3>Censo en el servidor</h3><p>Este EDAN tiene ' + esc(Number(e.numPersonas) || 0) + ' persona(s) en el censo. '
         + 'Por seguridad no quedan guardadas en el teléfono. Ábralo con señal para verlas o editarlas. Puede cambiar los demás pasos sin perder el censo.</p></section>';
     }
+    this._edanAsegurarHogares(e);
     const P = e.personas || [];
     const fams = this._edanFamilias(P);
     const edades = P.map(p => (p.edad === '' || p.edad == null) ? null : Number(p.edad)).filter(x => x !== null && isFinite(x));
     h += '<p class="edan-total">' + fams.length + ' familia(s) · ' + P.length + ' persona(s) · ' + edades.filter(x => x < 18).length + ' menor(es) de 18 · '
       + edades.filter(x => x >= 60).length + ' de 60 o más</p>';
-    if (!aviso) h += '<p class="edan-ayuda">Marque la casilla de arriba para empezar el censo.</p>';
-    h += fams.map(f => '<section class="edan-card"><h3>Familia ' + esc(f.familia) + '</h3>' + f.idx.map(i => {
+    if (!aviso) h += '<p class="edan-ayuda">Marque la casilla de arriba para empezar.</p>';
+    h += fams.map(f => '<section class="edan-card"><h3>Familia ' + esc(f.familia) + '</h3>' + this._edanHtmlVivienda(e, f.familia) + f.idx.map(i => {
       if (i === this._edanPersonaAbierta) return this._edanEditorPersona(i);
       const p = P[i]; const nombre = [p.nombres, p.apellidos].filter(Boolean).join(' ');
       const det = [p.parentesco, (p.tipoDoc || p.numDoc) ? [p.tipoDoc, p.numDoc].filter(Boolean).join(' ') : '', (p.edad === '' || p.edad == null) ? '' : p.edad + ' años'].filter(Boolean).join(' · ');
       return '<div class="edan-persona"><button type="button" class="edan-persona-res" data-edan-accion="persona" data-i="' + i + '"><strong>' + esc(nombre || '(sin nombre)')
         + '</strong><small>' + esc(det || 'Toque para completar') + '</small></button>'
         + '<button type="button" class="edan-quitar" data-edan-accion="quitarPersona" data-i="' + i + '">Quitar</button></div>';
-    }).join('') + '<button type="button" class="edan-btn-agregar" data-edan-accion="personaFam" data-fam="' + esc(f.familia) + '"' + (aviso ? '' : ' disabled') + '>+ Agregar persona a esta familia</button></section>').join('');
+    }).join('') + '<button type="button" class="edan-btn-agregar" data-edan-accion="personaFam" data-fam="' + esc(f.familia) + '"' + (aviso ? '' : ' disabled') + '>+ Agregar persona a esta familia</button>'
+      + '<button type="button" class="edan-btn-sec edan-listo" data-edan-accion="imprimirRufe" data-fam="' + esc(f.familia) + '">Imprimir RUFE de esta familia</button></section>').join('');
     h += '<button type="button" class="edan-btn-agregar" data-edan-accion="familia"' + (aviso ? '' : ' disabled') + '>+ Agregar familia</button>'
-      + '<p class="edan-ayuda">Una familia = un hogar. La primera persona es el jefe de hogar. Ubicación, tenencia, estado del inmueble y necesidades se copian a las demás personas de la familia; corrija si cambia.</p>';
+      + '<p class="edan-ayuda">Una familia = una hoja RUFE. La primera persona es el jefe de hogar.</p>';
     return h;
+  },
+
+  _edanHtmlVivienda(e, familia) {
+    const k = e.hogares.findIndex(x => x.familia === familia), x = e.hogares[k];
+    if (this._edanHogarAbierto === familia) return this._edanEditorHogar(k);
+    const det = [x.tipoBien, x.estado, x.tenencia, { URBANO: 'Urbano', RURAL: 'Rural' }[x.zona], x.direccion || x.sector].filter(Boolean).join(' · ');
+    return '<div class="edan-persona"><button type="button" class="edan-persona-res" data-edan-accion="hogar" data-fam="' + this._esc(familia) + '"><strong>Datos de la vivienda</strong><small>'
+      + this._esc(this._edanHogarConDatos(x) ? det || 'Con datos' : 'Toque para completar') + '</small></button></div>';
   },
 
   _edanAccionCenso(b, acc) {
     const e = this._edan; const P = e.personas;
     const abrir = (i) => {
-      this._edanPersonaAbierta = i; this._edanRender();
+      this._edanPersonaAbierta = i; this._edanHogarAbierto = 0; this._edanRender();
       const ed = document.getElementById('edanPersonaEditor'); if (ed && ed.scrollIntoView) ed.scrollIntoView({ block: 'start' });
     };
     if (acc === 'familia' || acc === 'personaFam') {
@@ -13255,6 +13413,10 @@ ${anexo}`;
       if (acc === 'familia') {
         const fam = P.reduce((m, x) => Math.max(m, this._edanNumero(x && x.familia)), 0) + 1;
         p = this._edanPersonaVacia(fam); p.parentesco = 'Jefe de hogar';
+        const antes = e.hogares[e.hogares.length - 1], x = this._edanHogarVacio(fam);
+        x.fechaRufe = (antes && antes.fechaRufe) || this._edanHoy().fecha; x.sector = antes ? antes.sector : e.sector;
+        if (antes) { x.zona = antes.zona; x.corregimiento = antes.corregimiento; }
+        e.hogares.push(x);
       } else {
         const fam = this._edanNumero(b.dataset.fam) || 1;
         p = this._edanPersonaVacia(fam);
@@ -13268,16 +13430,31 @@ ${anexo}`;
       abrir(Number(b.dataset.i));
     } else if (acc === 'personaCerrar') {
       this._edanPersonaAbierta = -1; this._edanRender();
+    } else if (acc === 'hogar') {
+      this._edanPersonaAbierta = -1; this._edanHogarAbierto = Number(b.dataset.fam); this._edanRender();
+      const ed = document.getElementById('edanHogarEditor'); if (ed && ed.scrollIntoView) ed.scrollIntoView({ block: 'start' });
+    } else if (acc === 'hogarCerrar') {
+      this._edanHogarAbierto = 0; this._edanRender();
+    } else if (acc === 'filaHogar' || acc === 'quitarFilaHogar') {
+      const lista = ((e.hogares[Number(b.dataset.k)] || {})[b.dataset.lista === 'animales' ? 'animales' : 'cultivos']);
+      if (!lista) return;
+      if (acc === 'quitarFilaHogar') lista.splice(Number(b.dataset.i), 1);
+      else if (lista.length < 4) lista.push(b.dataset.lista === 'animales' ? { especie: '', cantidad: 0 } : { cultivo: '', unidad: '', area: '' });
+      this._edanTocado(); this._edanRender();
     } else if (acc === 'quitarPersona') {
       const i = Number(b.dataset.i); const p = P[i]; if (!p) return;
       const nombre = [p.nombres, p.apellidos].filter(Boolean).join(' ') || 'esta persona';
-      this.confirmar('Quitar persona', '¿Quitar a ' + nombre + ' del censo?').then(ok => {
+      const ultima = P.filter(x => this._edanNumero(x.familia) === this._edanNumero(p.familia)).length === 1;
+      this.confirmar('Quitar persona', '¿Quitar a ' + nombre + '?' + (ultima ? ' Es la única de la familia ' + p.familia + ': también se quitan los datos de su vivienda.' : '')).then(ok => {
         if (!ok || this._edan !== e) return;
         P.splice(i, 1);
         if (this._edanPersonaAbierta === i) this._edanPersonaAbierta = -1;
         else if (this._edanPersonaAbierta > i) this._edanPersonaAbierta--;
         this._edanTocado(); this._edanRender();
       });
+    } else if (acc === 'imprimirRufe') {
+      this._edanGuardarBorrador();
+      this._imprimirCensoEDAN(e.id, true, Number(b.dataset.fam) || 0);
     } else if (acc === 'imprimirCenso') {
       this._edanGuardarBorrador();
       this._imprimirCensoEDAN(e.id);
@@ -13301,14 +13478,16 @@ ${anexo}`;
     e = this._edanNormalizar(e);
     if (e.censoFuera) {
       if (!navigator.onLine) throw new Error('Sin señal: el censo está en el servidor. Conéctese para imprimirlo o exportarlo.');
-      e.personas = await this._edanTraerCenso(id);
+      Object.assign(e, await this._edanTraerCenso(id));
     }
-    e.personas = e.personas.map(p => this._edanNormalizarPersona(p)).filter(p => p.nombres || p.apellidos || p.numDoc);
+    e.personas = this._edanPersonasUtiles(e);
     e.personas.sort((a, b) => a.familia - b.familia);
+    this._edanAsegurarHogares(e);
     return e;
   },
 
-  async _imprimirCensoEDAN(id) {
+  // rufe = una hoja por familia (FR-1703-SMD-69); sin rufe = la lista de personas (FR-1703-SMD-08). fam = solo esa familia.
+  async _imprimirCensoEDAN(id, rufe, fam) {
     const w = window.open('', '_blank', 'width=1200,height=850');
     if (!w) { this.toast('El navegador bloqueó la ventana. Permita pop-ups e intente de nuevo.', 'error'); return; }
     try { w.opener = null; } catch (e) {}
@@ -13318,11 +13497,66 @@ ${anexo}`;
     try {
       const e = await this._edanConCenso(id);
       if (!e.personas.length) { escribir('<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:Arial,sans-serif;padding:32px">Este EDAN no tiene personas en el censo.</body></html>'); return; }
-      escribir(this._edanCensoHtml(e));
+      escribir(rufe ? this._edanRufeHtml(e, fam) : this._edanCensoHtml(e));
       if (!w.closed) this._imprimirCuandoCarguenImagenes(w, 10000);
     } catch (err) {
       escribir('<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:Arial,sans-serif;padding:32px">No se pudo generar el censo: ' + this._esc(err.message) + '</body></html>');
     }
+  },
+
+  /* RUFE: mismos campos, orden y códigos del FR-1703-SMD-69 versión 01, con el escudo del Cuerpo. Una hoja por familia;
+     si tiene más de 10 personas sigue en otra hoja, como se hace en papel. */
+  _edanRufeHtml(e, fam) {
+    const esc = v => this._esc(String(v == null ? '' : v)), C = this._EDAN_CENSO;
+    const escudo = this._escudoActual ? (this._escudoActual() || (typeof LOGO_SMALL !== 'undefined' ? LOGO_SMALL : '')) : '';
+    const dia = f => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(f || ''); return m ? m[3] + '/' + m[2] + '/' + m[1] : ''; };
+    const x = si => '<td class="x">' + (si ? 'X' : '') + '</td>';
+    const cod = (lista, v, edad) => { const c = this._edanCodigoRufe(lista, v, edad); return c ? '<b>' + esc(c) + '</b>' : '<small>' + esc(v) + '</small>'; };
+    const leyenda = (t, lista, cols) => '<div class="ley"><b>' + t + '</b><ol style="columns:' + cols + '">' + C[lista].slice(0, lista === 'tiposDoc' ? 10 : undefined).map(o => '<li>' + esc(o[1].replace(' · ', ' ')) + '</li>').join('') + '</ol></div>';
+    const hojas = [];
+    this._edanFamilias(e.personas).filter(f => !fam || f.familia === fam).forEach(f => {
+      const h = e.hogares.find(y => y.familia === f.familia), P = f.idx.map(i => e.personas[i]), n = Math.ceil(P.length / 10);
+      for (let i = 0; i < n; i++) hojas.push({ h, lista: P.slice(i * 10, i * 10 + 10), desde: i * 10, parte: n > 1 ? ' · Hoja ' + (i + 1) + ' de ' + n : '' });
+    });
+    const cuerpo = hojas.map(({ h, lista, desde, parte }) => {
+      const personas = Array.from({ length: 10 }, (_, j) => {
+        const p = lista[j] || {}, m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(p.fechaNac || ''), permiso = ['PPT', 'PEP'].indexOf(p.tipoDoc) !== -1 ? p.tipoDoc + ' ' : '';
+        return '<tr><td class="c n">' + (desde + j + 1) + '</td><td>' + esc(p.nombres) + '</td><td>' + esc(p.apellidos) + '</td><td class="c">' + cod('tiposDoc', p.tipoDoc, p.edad) + '</td><td>' + esc(permiso + (p.numDoc || '')) + '</td><td class="c">' + cod('parentescos', p.parentesco) + '</td>'
+          + ['M', 'F', 'T'].map(g => '<td class="c g">' + (p.genero === g ? '<b class="on">' + g + '</b>' : g) + '</td>').join('')
+          + (m ? '<td class="c">' + m[3] + '</td><td class="c">' + m[2] + '</td><td class="c">' + m[1] + '</td>' : p.edad !== '' && p.edad != null ? '<td class="c" colspan="3">' + esc(p.edad) + ' años</td>' : '<td></td><td></td><td></td>')
+          + '<td class="c">' + cod('etnias', p.etnia) + '</td><td>' + esc(p.telefono) + '</td></tr>';
+      }).join('');
+      const bienes = Array.from({ length: 7 }, (_, i) => '<tr><td>' + esc(C.bien[i]) + '</td>' + x(h.tipoBien === C.bien[i]) + '<td>' + esc(C.bien[i + 7]) + '</td>' + x(h.tipoBien === C.bien[i + 7]) + '</tr>').join('');
+      const marcas = (t, l, v) => '<table><tr><th colspan="2">' + t + '</th></tr>' + l.map(o => '<tr><td>' + esc(o) + '</td>' + x(o === v) + '</tr>').join('') + '</table>';
+      const agro = Array.from({ length: 4 }, (_, i) => { const c = h.cultivos[i] || {}, a = h.animales[i] || {}; return '<tr><td class="c n">' + (i + 1) + '</td><td>' + esc(c.cultivo) + '</td><td>' + esc(c.unidad) + '</td><td>' + esc(c.area) + '</td><td>' + esc(a.especie) + '</td><td>' + esc(a.cantidad || '') + '</td></tr>'; }).join('');
+      return '<section class="hoja"><header>' + (escudo ? '<img src="' + esc(escudo) + '" alt="">' : '') + '<div><h1>Registro Unifamiliar de Emergencias (RUFE)</h1><div class="sub">Cuerpo de Bomberos Voluntarios de Inírida · Familia ' + esc(h.familia) + parte
+        + '</div></div><div class="cod">Campos del formato<br><b>FR-1703-SMD-69</b> versión 01</div></header>'
+        + '<table class="cab"><tr><th>Departamento</th><td>' + esc(e.departamento) + '</td><th>Evento</th><td>' + esc(this._edanTitulo(e)) + '</td><th rowspan="2">Fecha RUFE</th><td rowspan="2" class="c">' + dia(h.fechaRufe) + '</td></tr>'
+        + '<tr><th>Municipio</th><td>' + esc(e.municipio) + '</td><th>Fecha evento</th><td>' + dia(e.fecha) + '</td></tr></table>'
+        + '<div class="cuatro"><table><tr><th colspan="4">Ubicación del bien</th></tr><tr><td>Urbano</td>' + x(h.zona === 'URBANO') + '<td>Rural</td>' + x(h.zona === 'RURAL') + '</tr>'
+        + [['Corregimiento', h.corregimiento], ['Vereda / sector / barrio', h.sector], ['Dirección', h.direccion]].map(r => '<tr><td>' + r[0] + '</td><td colspan="3"><b class="dato">' + esc(r[1]) + '</b></td></tr>').join('')
+        + '<tr><th colspan="4">Alojamiento actual</th></tr><tr><td colspan="3">Lugar habitual de su residencia</td>' + x(h.alojamiento === 'HABITUAL') + '</tr><tr><td colspan="3">Evacuado fuera de su residencia</td>' + x(h.alojamiento === 'EVACUADO') + '</tr></table>'
+        + marcas('Forma de tenencia', C.tenencia, h.tenencia) + marcas('Estado del bien', C.estado, h.estado) + '<table><tr><th colspan="4">Tipo de bien</th></tr>' + bienes + '</table></div>'
+        + '<table class="gente"><thead><tr><th rowspan="2">N.º</th><th rowspan="2" style="width:17%">Nombre(s)</th><th rowspan="2" style="width:17%">Apellido(s)</th><th rowspan="2">Tipo de<br>documento</th><th rowspan="2" style="width:13%">Número de documento</th><th rowspan="2">Parentesco</th><th colspan="3" rowspan="2">Identidad<br>de género</th>'
+        + '<th colspan="3">Fecha de nacimiento</th><th rowspan="2">Pertenencia<br>étnica</th><th rowspan="2" style="width:11%">N.º de teléfono</th></tr><tr><th>Día</th><th>Mes</th><th>Año</th></tr></thead><tbody>' + personas + '</tbody></table>'
+        + '<div class="leyendas">' + leyenda('Tipo de documento', 'tiposDoc', 2) + leyenda('Parentesco', 'parentescos', 3) + leyenda('Pertenencia étnica', 'etnias', 1) + '</div>'
+        + '<div class="abajo"><table class="agro"><tr><th colspan="6">Sector agropecuario</th></tr><tr><th>N.º</th><th style="width:28%">Tipo de cultivo</th><th style="width:19%">Unidad de medida</th><th>Área (cantidad)</th><th style="width:22%">Sector pecuario (especie)</th><th>Cantidad</th></tr>' + agro + '</table>'
+        + '<div><div class="vobo"><div><b>Vo.Bo. CMGRD/CDGRD</b></div><div><b>Observaciones</b><p' + (String(h.observaciones || '').length > 260 ? ' class="largo"' : '') + '>' + esc(h.observaciones) + '</p></div></div>'
+        + '<p class="nota">«Los datos personales solicitados serán tratados y almacenados de manera confidencial por la UNGRD con el fin de realizar análisis estadísticos y mejorar nuestros servicios; en ningún caso serán utilizados para otros propósitos, ni compartidos con terceros sin su consentimiento. '
+        + 'Al proporcionar sus datos, usted manifiesta que ha leído y entendido la Política de Tratamiento de Datos de la entidad, disponible en: https://portal.gestiondelriesgo.gov.co/Documents/Ley_Transparencia/Politica-de-Tratamiento-de-Datos-Personales.pdf.»</p></div></div>'
+        + '<p class="quien">Diligenció: <b>' + esc(e.elaboradoPor) + '</b>' + (e.cargo ? ', ' + esc(e.cargo) : '') + ' · ' + esc(e.entidad) + ' · ' + esc(e.id) + '</p></section>';
+    }).join('');
+    return '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>RUFE — ' + esc(e.municipio) + ' — ' + esc(e.fecha) + '</title><style>'
+      + this._docFuentes() + '@page{size:letter landscape;margin:0}*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-family:Barlow,Arial,sans-serif;color:#16223f;margin:0;font-size:7.6pt}'
+      + '.hoja{width:279mm;height:215mm;overflow:hidden;padding:7mm 9mm 5mm;break-after:page}.hoja:last-child{break-after:auto}'
+      + 'header{display:flex;gap:10px;align-items:center;border-bottom:2.3pt solid #d81f27;padding-bottom:4px;margin-bottom:5px}header img{width:40px;height:40px;object-fit:contain}h1{font-family:Oswald,Arial,sans-serif;font-size:14pt;line-height:1.15;margin:0}.sub{color:#566074}.cod{margin-left:auto;text-align:right;font-size:7pt;color:#566074}.cod b{color:#16223f;font-size:8.6pt}'
+      + 'table{width:100%;border-collapse:collapse}td,th{border:.5pt solid #9aa3ae;padding:1.2px 4px;vertical-align:middle;text-align:left;overflow-wrap:anywhere}th{background:#eceef1;font-weight:600;font-size:7pt;text-align:center;overflow-wrap:normal}.c{text-align:center}.x{width:16px;padding:0;text-align:center;font-weight:700;font-size:8.6pt}.dato{font-weight:600}small{font-size:6.4pt}'
+      + '.cab{margin-bottom:5px}.cab th{width:11%;text-align:left}.cab td{font-weight:600;font-size:8.2pt}.cuatro{display:grid;grid-template-columns:34% 14% 14% 1fr;gap:8px;align-items:start;margin-bottom:5px}.cuatro td{height:4.3mm;padding:.6px 4px;font-size:7.2pt;line-height:1.1}'
+      + '.gente tbody td{height:6.6mm;padding:0 4px;font-size:7.8pt;line-height:1.05}.g{width:17px;padding:0;color:#7d8696}.on{display:inline-block;min-width:13px;line-height:12px;border:1.3pt solid #16223f;border-radius:50%;color:#16223f}.n{color:#566074;width:18px}'
+      + '.leyendas{display:grid;grid-template-columns:29% 45% 1fr;gap:10px;margin:4px 0}.ley{font-size:6.3pt;line-height:1.25}.ley ol{list-style:none;margin:0;padding:0;column-gap:8px}.ley li{break-inside:avoid}'
+      + '.abajo{display:grid;grid-template-columns:47% 1fr;gap:10px}.agro td{height:5mm}.vobo{display:grid;grid-template-columns:42% 1fr;border:.5pt solid #9aa3ae}.vobo>div{height:23mm;padding:2px 4px;overflow:hidden;font-size:7pt}.vobo>div+div{border-left:.5pt solid #9aa3ae}.vobo p{margin:1px 0 0;overflow-wrap:anywhere}.vobo .largo{font-size:6.2pt;line-height:1.15}'
+      + '.nota{font-size:5.9pt;line-height:1.25;font-style:italic;margin:3px 0 0}.quien{margin:4px 0 0;font-size:7pt}'
+      + '</style></head><body>' + cuerpo + '</body></html>';
   },
 
   // 13 personas por hoja, 2 filas por persona (nombres / apellidos), como el FR-1703-SMD-08.
@@ -13380,9 +13614,13 @@ ${anexo}`;
     const sino = v => (v === true || v === 'SI') ? 'SI' : 'NO';
     const cab = ['Departamento', 'Municipio', 'Evento', 'Fecha evaluación', 'Sector', 'Familia', 'Nº', 'Nombres', 'Apellidos', 'Tipo documento', 'Número documento',
       'Parentesco con el jefe de hogar', 'Género', 'Edad', 'Etnia', 'Estado de salud', 'Afiliación régimen de salud', 'Ubicación', 'Propiedad', 'Estado del inmueble',
-      'AHE alimentaria', 'AHE no alimentaria', 'Materiales rehabilitación vivienda', 'Subsidio de arriendo'];
+      'AHE alimentaria', 'AHE no alimentaria', 'Materiales rehabilitación vivienda', 'Subsidio de arriendo',
+      'Fecha de nacimiento', 'Teléfono', 'Fecha RUFE', 'Corregimiento', 'Vereda, sector o barrio del bien', 'Dirección del bien', 'Alojamiento actual', 'Forma de tenencia', 'Estado del bien', 'Tipo de bien', 'Cultivos', 'Animales', 'Observaciones de la familia'];
+    const deLaFamilia = p => { const x = e.hogares.find(y => y.familia === p.familia) || this._edanHogarVacio(0);
+      return [x.fechaRufe, x.corregimiento, x.sector, x.direccion, { HABITUAL: 'Lugar habitual', EVACUADO: 'Evacuado' }[x.alojamiento], x.tenencia, x.estado, x.tipoBien,
+        x.cultivos.map(c => [c.cultivo, c.area, c.unidad].filter(Boolean).join(' ')).join(', '), x.animales.map(c => [c.especie, c.cantidad].filter(Boolean).join(' ')).join(', '), x.observaciones]; };
     const filas = e.personas.map((p, i) => [e.departamento, e.municipio, this._edanTitulo(e), e.fecha, e.sector, p.familia, i + 1, p.nombres, p.apellidos, p.tipoDoc, p.numDoc,
-      p.parentesco, p.genero, p.edad, p.etnia, p.estadoSalud, p.regimenSalud, p.zona, p.propiedad, p.estadoInmueble, sino(p.aheAlim), sino(p.aheNoAlim), sino(p.matRehab), sino(p.subArriendo)]);
+      p.parentesco, p.genero, p.edad, p.etnia, p.estadoSalud, p.regimenSalud, p.zona, p.propiedad, p.estadoInmueble, sino(p.aheAlim), sino(p.aheNoAlim), sino(p.matRehab), sino(p.subArriendo), p.fechaNac, p.telefono].concat(deLaFamilia(p)));
     return '﻿' + [cab].concat(filas).map(r => r.map(celda).join(';')).join('\r\n') + '\r\n';
   },
 
@@ -13510,7 +13748,7 @@ ${anexo}`;
       documento: 'Consolidado de evaluación de daños y análisis de necesidades — EDAN',
       rotulo: 'EDAN · versión ' + (e.rev || 0),
       numero: e.id || '',
-      intro: 'Formato basado en FR-1703-SMD-09 / FR-1703-SMD-08 (UNGRD). Generado ' + new Date().toLocaleString('es-CO'),
+      intro: 'Formato basado en FR-1703-SMD-09 (UNGRD); las familias van en el RUFE. Generado ' + new Date().toLocaleString('es-CO'),
       pie: 'Documento de apoyo generado por la app. No reemplaza el visto bueno del CMGRD ni el reporte oficial a la UNGRD. Costos: estimación del evaluador.',
       css: ".doc-contenido section{break-inside:avoid}.doc-contenido h3{font-size:8.6pt;font-weight:600;margin:6pt 0 1pt}.kv{display:grid;grid-template-columns:1fr 1fr;column-gap:18pt}.kv div{border-bottom:.45pt solid #d9dde3;padding:3pt 0;overflow-wrap:anywhere}.kv b{display:block;font-size:7.3pt;font-weight:600;color:#566074}.op{display:inline-block;width:32%;font-size:8pt;margin:1px 0}.ne{color:#566074;font-style:italic}.firmas{display:grid;grid-template-columns:repeat(3,1fr);gap:18pt;margin-top:34pt;break-inside:avoid}.firmas div{border-top:.8pt solid #16223f;padding-top:4pt;font-size:8pt;text-align:center}.fotos{display:grid;grid-template-columns:repeat(3,1fr);gap:7pt}.fotos figure{margin:0;break-inside:avoid}.fotos img{width:100%;height:120pt;object-fit:cover;border:.6pt solid #9aa3ae;display:block}.fotos figcaption{font-size:7.2pt;color:#566074}@media print{.doc-contenido section{break-inside:auto}}",
       cuerpo: ''
@@ -13538,7 +13776,7 @@ ${anexo}`;
       + sec(12, 'Sector agropecuario', tabla(['Subsector'].concat(C.agroCampos.map(x => x[1])), agroFilas))
       + sec(13, 'Comercio y empresas', tabla(['Tipo', 'Establecimientos afectados'], comFilas))
       + sec(14, 'Análisis de necesidades', tabla(['Sector', 'Necesidad', 'Cantidad', 'Equipos o elementos requeridos', 'Costo estimado'], necesidades))
-      + ((e.personas || []).length || Number(e.numPersonas) ? '<p><strong>Censo de familias (FR-1703-SMD-08):</strong> ' + esc((e.personas || []).length || Number(e.numPersonas)) + ' persona(s), en documento aparte.</p>' : '')
+      + ((e.personas || []).length || Number(e.numPersonas) ? '<p><strong>Familias registradas (RUFE, FR-1703-SMD-69):</strong> ' + esc((e.personas || []).length || Number(e.numPersonas)) + ' persona(s), en documento aparte.</p>' : '')
       + ((e.fotos || []).length ? sec(15, 'Registro fotográfico', '<div class="fotos">' + e.fotos.map((ft, i) => { const src = this._edanFotoSrc(ft, 'w800'); return src ? '<figure><img src="' + esc(src) + '" alt=""><figcaption>Foto ' + (i + 1) + ' · ' + esc(this._EDAN_FOTO_SECC[ft.seccion] || '') + (ft.nota ? ' — ' + esc(ft.nota) : '') + '</figcaption></figure>' : ''; }).join('') + '</div>') : '')
       + sec((e.fotos || []).length ? 16 : 15, 'Observaciones', e.observaciones ? '<p>' + esc(e.observaciones) + '</p>' : '<p class="ne">Sin observaciones.</p>')
       + '<div class="firmas"><div>Quien diligencia<br><strong>' + esc(e.elaboradoPor || '') + '</strong>' + (e.cargo ? '<br>' + esc(e.cargo) : '') + '</div>'
