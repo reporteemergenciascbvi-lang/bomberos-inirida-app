@@ -5,13 +5,10 @@
 
 // ==================== CONFIGURACIÓN HARDCODED ====================
 const GOOGLE_CLIENT_ID = '1091938050057-ccvp04hm6mg5m1aao1j3lv2cqn474vs5.apps.googleusercontent.com';
-const ADMIN_EMAILS = [
-  'gilrangeljeancarlosjeferson@gmail.com',
-  'bomberosinirida@gmail.com',
-  'reporteemergenciascbvi@gmail.com',
-  'tesoreria.bomberosinirida@gmail.com'
-];
-const ADMIN_EMAIL = ADMIN_EMAILS[0]; // compatibilidad
+// v6.78: la lista de admins ya NO vive en el código (fuga de correos → phishing).
+// esAdmin() usa esAdminSrv del servidor, cacheado en IndexedDB tras el login.
+const ADMIN_EMAILS = [];
+const ADMIN_EMAIL = 'admin@cbvi.app'; // placeholder, ya no se usa para auth
 const ADMIN_PASSWORD = ''; // La contraseña NO está en el código — el admin la escribe al entrar al panel.
 const TELEFONO_ESTACION = '314 531 1605';
 const NOMBRE_ESTACION = 'CBVI';
@@ -24,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.77';
+const APP_VERSION = '6.78';
 const APP_VERSION_NOTAS = [
+  'v6.78: Refuerzo de seguridad interno (subidas de fotos y protección del navegador). No cambia nada visible.',
   'v6.77: Nuevos tipos: Quema prohibida, Quema controlada y Quema de basura o llantas. Al marcar un incendio de vegetación o una quema se abre una guía de 2 o 3 preguntas que le dice cuál marcar y cómo va en el RUE. El área afectada se puede anotar en fanegadas, cuadras, m² u otras unidades y la app la pasa sola a hectáreas.',
   'v6.76: Con señal débil la app abre más rápido con lo que ya tiene guardado y se actualiza sola por detrás. Si algo falla en su teléfono, la app ahora lo avisa sola al administrador para corregirlo.',
   'v6.75: El reporte avisa si las horas quedaron en desorden (por ejemplo, la salida antes de la llamada) y lo lleva a corregirlas. La pantalla de ingreso estrena fondo.',
