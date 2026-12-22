@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.81';
+const APP_VERSION = '6.82';
 const APP_VERSION_NOTAS = [
+  'v6.82: Mapeo correcto al RUE. Los tipos Quema prohibida y Quema de basura o llantas ahora apuntan a los dos textos oficiales del catálogo de 48 eventos (sin esto, el RUE los rechazaría como evento inexistente). Nada cambia en los reportes ya guardados.',
   'v6.81: El reporte de incidente ahora se llena por pasos, un tema por pantalla. Usted responde qué hubo (víctimas, daños, apoyo) y solo ve lo que aplica. La app le avisa si algo falta o no concuerda y al final le muestra todo para revisar. Si prefiere el formulario de siempre, toque Ver todo el formulario. El barrio, vereda o comunidad ahora es obligatorio.',
   'v6.80: Panel de administración más despejado: tres pestañas (Reportes, Personal y Estación) y cada herramienta se abre al tocarla. El área de incendios de vegetación y quemas se anota solo en hectáreas, metros cuadrados o kilómetros cuadrados.',
   'v6.79: Corregido: los botones de la app vuelven a responder.',
@@ -315,8 +316,8 @@ const TIPOS_CON_AREA = ['Incendio forestal', 'Incendio de interfaz', 'Quema proh
 const RUE_FUEGO_VEGETAL = {
   'Incendio forestal': 'INCENDIO FORESTAL (COBERTURA VEGETAL)',
   'Incendio de interfaz': 'INCENDIO DE INTERFAZ',
-  'Quema prohibida': 'QUEMA PROHIBIDA (AFECTACIÓN VEGETAL < 1 ha)',
-  'Quema de basura o llantas': 'OTRAS QUEMAS PROHIBIDAS (BASURA, LLANTAS)',
+  'Quema prohibida': 'QUEMA PROHIBIDA (AFECTACION VEGETAL MENOR A 1 HECTAREA)',
+  'Quema de basura o llantas': 'OTRAS QUEMAS PROHIBIDAS (BASURA, LLANTAS, ETC)',
   'Quema controlada': 'OTROS (el RUE no tiene evento para la quema con permiso)'
 };
 /* Umbrales: conato < 5.000 m² (IDEAM); el evento del RUE "QUEMA PROHIBIDA" es para menos de 1 ha. */
