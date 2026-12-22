@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.79';
+const APP_VERSION = '6.80';
 const APP_VERSION_NOTAS = [
+  'v6.80: Panel de administración más despejado: tres pestañas (Reportes, Personal y Estación) y cada herramienta se abre al tocarla. El área de incendios de vegetación y quemas se anota solo en hectáreas, metros cuadrados o kilómetros cuadrados.',
   'v6.79: Corregido: los botones de la app vuelven a responder.',
   'v6.78: Refuerzo de seguridad interno (subidas de fotos y protección del navegador). No cambia nada visible.',
   'v6.77: Nuevos tipos: Quema prohibida, Quema controlada y Quema de basura o llantas. Al marcar un incendio de vegetación o una quema se abre una guía de 2 o 3 preguntas que le dice cuál marcar y cómo va en el RUE. El área afectada se puede anotar en fanegadas, cuadras, m² u otras unidades y la app la pasa sola a hectáreas.',
@@ -320,16 +321,11 @@ const RUE_FUEGO_VEGETAL = {
 /* Umbrales: conato < 5.000 m² (IDEAM); el evento del RUE "QUEMA PROHIBIDA" es para menos de 1 ha. */
 const HA_CONATO = 0.5;
 const HA_LIMITE_QUEMA = 1;
-/* Unidades de fábrica. El admin puede cambiarlas en el Panel (guardarUnidadesArea); ha y m² son
-   fijas porque lo guardado está en hectáreas. Fanegada, cuadra y plaza: 6.400 m² (80 × 80 m), lo
-   habitual en Colombia; hay variaciones regionales y por eso son editables. */
-const UNIDADES_AREA_FABRICA = [
-  { id: 'ha', nombre: 'ha', m2: 10000, activa: true, fija: true },
-  { id: 'm2', nombre: 'm²', m2: 1, activa: true, fija: true },
-  { id: 'km2', nombre: 'km²', m2: 1000000, activa: true },
-  { id: 'fanegada', nombre: 'Fanegada', m2: 6400, activa: true },
-  { id: 'cuadra', nombre: 'Cuadra', m2: 6400, activa: true },
-  { id: 'plaza', nombre: 'Plaza', m2: 6400, activa: false }
+/* Lo guardado está siempre en hectáreas; estas son las unidades en que se puede escribir. */
+const UNIDADES_AREA = [
+  { id: 'ha', nombre: 'ha', m2: 10000 },
+  { id: 'm2', nombre: 'm²', m2: 1 },
+  { id: 'km2', nombre: 'km²', m2: 1000000 }
 ];
 
 const CAUSAS = [
@@ -1000,8 +996,6 @@ const app = {
         if (typeof _rp.data.esAdmin === 'boolean') this.usuario.esAdminSrv = _rp.data.esAdmin;
         // v6.13: escudo del cuerpo → se cachea y repinta el logo al instante.
         if (typeof _rp.data.escudoUrl === 'string') this._aplicarEscudo(_rp.data.escudoUrl);
-        // v6.77: unidades de área del cuerpo (null = las de fábrica).
-        if ('unidadesArea' in _rp.data) this._aplicarUnidadesArea(_rp.data.unidadesArea);
         this._ultimoErrorPase = '';
         this._ocultarAvisoSesionAdmin();
         await DB.guardarConfig('sesion', this.usuario);
@@ -1922,8 +1916,6 @@ const app = {
         this.usuario.pase = data.pase;
         this._ultimoErrorPase = '';
         this._ocultarAvisoSesionAdmin();
-        // v6.77: si el admin cambió las unidades de área, llegan al abrir la app con señal.
-        if ('unidadesArea' in data) this._aplicarUnidadesArea(data.unidadesArea);
         // v6.05: se refresca el privilegio desde la hoja en CADA arranque con
         // señal. Si cambió (te agregaron o te quitaron), la interfaz se redibuja
         // sola; si no, el menú seguiría mostrando lo de antes indefinidamente.
@@ -3957,7 +3949,6 @@ const app = {
     this._adminAutorizado = true;
     this.irA('pantallaPanelAdmin');
     this._pintarEscudoPanel();
-    this._pintarUnidadesAdmin();   // v6.77
     this._cargarFlota(true).then(() => this._renderFlotaAdmin()).catch(() => {});
     // v5.94: si venías de "Ver reporte completo" (p. ej. desde el Mapa de
     // Emergencias), la vista de detalle quedaba abierta y al reentrar al Panel
@@ -3994,7 +3985,13 @@ const app = {
 
   // v5.94: deja el Panel Admin en su estado inicial (lista visible, detalle y
   // edición ocultos). Seguro de llamar aunque algún nodo no exista.
+  _vistaPanel(vista) {
+    document.querySelectorAll('#pantallaPanelAdmin .pa-vista').forEach(x => { x.hidden = x.dataset.vista !== vista; });
+    document.querySelectorAll('#pantallaPanelAdmin .pa-tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.vista === vista)));
+  },
+
   _resetVistaPanelAdmin() {
+    this._vistaPanel('reportes');
     const viendo = document.getElementById('panelAdminViendo');
     const editando = document.getElementById('panelAdminEditando');
     const wrap = document.getElementById('listaReportesAdminWrap');
@@ -4601,6 +4598,7 @@ const app = {
     if (!rBase) { this.toast('Reporte no encontrado', 'error'); return; }
 
     // Mostrar el panel de visualización
+    this._vistaPanel('reportes');
     document.getElementById('listaReportesAdminWrap').style.display = 'none';
     document.getElementById('panelAdminViendo').style.display = 'block';
     this._animarEntrada(document.getElementById('panelAdminViendo'));   // v6.11
@@ -5660,7 +5658,9 @@ const app = {
     const anillo = document.getElementById('tourAnillo');
     if (!anillo) return;
     if (!selector) { anillo.style.opacity = '0'; return; }
-    let el = null;
+    let el = document.querySelector(selector);
+    const vista = el && el.closest('.pa-vista');
+    if (vista) this._vistaPanel(vista.dataset.vista);
     for (let intento = 0; intento < 10; intento++) {
       el = document.querySelector(selector);
       if (el && el.offsetParent !== null) break;
@@ -7118,35 +7118,6 @@ ${anexo}`;
      guardado (envío y edición admin) y el esquema de la hoja no cambian. La guía no guarda nada. */
   _veg: { material: '', control: '', permiso: '', viviendas: '' },
 
-  _unidadesArea(incluirOcultas) {
-    let lista = null;
-    try {
-      const raw = JSON.parse(localStorage.getItem('cbvi_unidades_area') || 'null');
-      if (Array.isArray(raw)) lista = raw;
-    } catch (e) { lista = null; }
-    const limpia = [];
-    const ids = {};
-    UNIDADES_AREA_FABRICA.filter(u => u.fija).forEach(u => { limpia.push(Object.assign({}, u)); ids[u.id] = true; });
-    (lista || UNIDADES_AREA_FABRICA).forEach(u => {
-      if (!u || ids[u.id]) return;
-      const m2 = Number(u.m2);
-      const nombre = String(u.nombre || '').trim().slice(0, 24);
-      if (!nombre || !(m2 > 0) || !isFinite(m2) || !/^[a-z0-9_-]{1,20}$/.test(String(u.id || ''))) return;
-      ids[u.id] = true;
-      limpia.push({ id: String(u.id), nombre: nombre, m2: m2, activa: u.activa !== false });
-    });
-    return incluirOcultas ? limpia : limpia.filter(u => u.activa);
-  },
-
-  _aplicarUnidadesArea(lista) {
-    try {
-      if (Array.isArray(lista)) localStorage.setItem('cbvi_unidades_area', JSON.stringify(lista));
-      else if (lista === null) localStorage.removeItem('cbvi_unidades_area');
-    } catch (e) {}
-    try { this._vegPintarArea(); } catch (e) {}
-    try { if (this.pantallaActual === 'pantallaPanelAdmin') this._pintarUnidadesAdmin(); } catch (e) {}
-  },
-
   /* "1.500" = mil quinientos (punto de miles); "1,5" y "1.5" = uno y medio. Devuelve NaN si no es número. */
   _numeroCO(txt) {
     let s = String(txt == null ? '' : txt).trim().replace(/\s/g, '');
@@ -7293,7 +7264,7 @@ ${anexo}`;
   _vegUnidadSel: '',
 
   _vegUnidadActual(lista) {
-    const l = lista || this._unidadesArea();
+    const l = lista || UNIDADES_AREA;
     let id = this._vegUnidadSel;
     if (!id) { try { id = localStorage.getItem('cbvi_unidad_area') || 'ha'; } catch (e) { id = 'ha'; } }
     return l.find(u => u.id === id) || l[0];
@@ -7301,7 +7272,7 @@ ${anexo}`;
 
   _vegElegirUnidad(btn) {
     const id = btn && btn.getAttribute('data-u');
-    const u = this._unidadesArea().find(x => x.id === id);
+    const u = UNIDADES_AREA.find(x => x.id === id);
     if (!u) return;
     // Cambiar de unidad CONVIERTE el número escrito: el área real no cambia por tocar otro botón.
     const inp = document.getElementById('f_veg_area');
@@ -7321,7 +7292,7 @@ ${anexo}`;
   _vegPintarArea(desdeInput) {
     const cont = document.getElementById('vegUnidades');
     if (!cont) return;
-    const lista = this._unidadesArea();
+    const lista = UNIDADES_AREA;
     const actual = this._vegUnidadActual(lista);
     cont.innerHTML = lista.map(u =>
       '<button type="button" class="veg-unidad" data-u="' + this._esc(u.id) + '" aria-pressed="' + (u.id === actual.id) + '" onclick="app._vegElegirUnidad(this)">' + this._esc(u.nombre) + '</button>'
@@ -7391,65 +7362,6 @@ ${anexo}`;
     if (caja && caja.classList.contains('colapsada')) caja.classList.remove('colapsada');
     if (sec && !sec.hidden) { try { sec.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {} }
     return false;
-  },
-
-  /* ── Panel Admin: unidades de área ── */
-  _pintarUnidadesAdmin() {
-    const cont = document.getElementById('listaUnidadesArea');
-    if (!cont) return;
-    const lista = this._unidadesArea(true);
-    const fijas = lista.filter(u => u.fija).length;
-    cont.innerHTML = lista.map((u, i) => (i === fijas ? '<div class="ua-encabezado" aria-hidden="true"><span>Ver</span><span>Nombre</span><span>m² de una</span><span></span></div>' : '') + (u.fija
-      ? '<div class="ua-fila ua-fija"><span class="ua-nombre">' + this._esc(u.nombre) + '</span><span class="ua-m2">' + this._esc(this._fmtCO(u.m2)) + ' m²</span><span class="ua-nota">Fija</span></div>'
-      : '<div class="ua-fila" data-i="' + i + '">'
-        + '<label class="ua-activa"><input type="checkbox" ' + (u.activa ? 'checked' : '') + ' aria-label="Mostrar ' + this._esc(u.nombre) + '"></label>'
-        + '<input type="text" class="ua-in-nombre" maxlength="24" value="' + this._esc(u.nombre) + '" aria-label="Nombre de la unidad">'
-        + '<input type="text" inputmode="decimal" class="ua-in-m2" value="' + this._esc(String(u.m2).replace('.', ',')) + '" aria-label="Metros cuadrados de una ' + this._esc(u.nombre) + '">'
-        + '<input type="hidden" class="ua-id" value="' + this._esc(u.id) + '">'
-        + '<button type="button" class="ua-quitar" onclick="this.closest(\'.ua-fila\').remove()" aria-label="Quitar ' + this._esc(u.nombre) + '"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>'
-        + '</div>')).join('');
-  },
-
-  agregarUnidadAreaAdmin() {
-    const cont = document.getElementById('listaUnidadesArea');
-    if (!cont) return;
-    if (cont.querySelectorAll('.ua-fila').length >= 12) { this.toast('Máximo 12 unidades.', 'error'); return; }
-    const fila = document.createElement('div');
-    fila.className = 'ua-fila';
-    fila.innerHTML = '<label class="ua-activa"><input type="checkbox" checked aria-label="Mostrar unidad nueva"></label>'
-      + '<input type="text" class="ua-in-nombre" maxlength="24" placeholder="Nombre" aria-label="Nombre de la unidad">'
-      + '<input type="text" inputmode="decimal" class="ua-in-m2" placeholder="m² de una" aria-label="Metros cuadrados de una unidad">'
-      + '<input type="hidden" class="ua-id" value="">'
-      + '<button type="button" class="ua-quitar" onclick="this.closest(\'.ua-fila\').remove()" aria-label="Quitar unidad"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>';
-    cont.appendChild(fila);
-    const n = fila.querySelector('.ua-in-nombre'); if (n) n.focus();
-  },
-
-  async guardarUnidadesAreaAdmin(btn) {
-    return this._conBloqueo(btn, 'Guardando...', async () => {
-      const filas = Array.from(document.querySelectorAll('#listaUnidadesArea .ua-fila:not(.ua-fija)'));
-      const unidades = [];
-      for (const f of filas) {
-        const nombre = (f.querySelector('.ua-in-nombre') || {}).value || '';
-        const m2 = this._numeroCO((f.querySelector('.ua-in-m2') || {}).value);
-        if (!nombre.trim() && !(m2 > 0)) continue;                 // fila vacía: se ignora
-        if (!nombre.trim() || !(m2 > 0)) { this.toast('Cada unidad necesita nombre y metros cuadrados mayores que cero.', 'error'); return; }
-        let id = (f.querySelector('.ua-id') || {}).value || '';
-        if (!id) id = nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20);
-        unidades.push({ id: id, nombre: nombre.trim(), m2: m2, activa: !!(f.querySelector('.ua-activa input') || {}).checked });
-      }
-      try {
-        const r = await fetch(URL_BACKEND, {
-          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ accion: 'guardarUnidadesArea', unidades: unidades, adminEmail: this.usuario && this.usuario.email })
-        });
-        const d = await r.json();
-        if (!d.ok) { this.toast(d.error || 'No se pudo guardar.', 'error'); return; }
-        this._aplicarUnidadesArea(d.unidades);
-        this._pintarUnidadesAdmin();
-        this.toast('✅ Unidades guardadas. Los teléfonos las reciben al abrir la app con señal.', 'exito');
-      } catch (e) { this.toast('Sin conexión: no se pudieron guardar las unidades.', 'error'); }
-    });
   },
 
   /* v6.38: marca un campo obligatorio vacío (rojo + sacudida) y limpia la marca en
