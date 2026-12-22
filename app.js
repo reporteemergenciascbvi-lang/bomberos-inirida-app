@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.82';
+const APP_VERSION = '6.83';
 const APP_VERSION_NOTAS = [
+  'v6.83: Reporte más fácil de llenar. Los tipos de incidente van por grupos y cada uno dice cuándo marcarlo. El lugar se puede marcar moviendo un mapa. Si un nombre no está en la base, la app ofrece los parecidos. Víctimas: los números y la lista se cuadran solos y solo se pide lo que aplica. Si el incidente parece ya reportado, la app avisa antes de enviarlo.',
   'v6.82: Mapeo correcto al RUE. Los tipos Quema prohibida y Quema de basura o llantas ahora apuntan a los dos textos oficiales del catálogo de 48 eventos (sin esto, el RUE los rechazaría como evento inexistente). Nada cambia en los reportes ya guardados.',
   'v6.81: El reporte de incidente ahora se llena por pasos, un tema por pantalla. Usted responde qué hubo (víctimas, daños, apoyo) y solo ve lo que aplica. La app le avisa si algo falta o no concuerda y al final le muestra todo para revisar. Si prefiere el formulario de siempre, toque Ver todo el formulario. El barrio, vereda o comunidad ahora es obligatorio.',
   'v6.80: Panel de administración más despejado: tres pestañas (Reportes, Personal y Estación) y cada herramienta se abre al tocarla. El área de incendios de vegetación y quemas se anota solo en hectáreas, metros cuadrados o kilómetros cuadrados.',
@@ -358,6 +359,61 @@ const PREGUNTAS_FORM = [
   { k: 'causa', q: '¿Se conoce o sospecha la causa?' },
   { k: 'orgs', q: '¿Apoyó otra entidad o persona?' }
 ];
+
+/* Paso "¿Qué pasó?": los mismos TIPOS_EVENTO repartidos en grupos, cada uno con una frase que dice
+   cuándo marcarlo. Un tipo nuevo tiene que entrar aquí o la prueba de pasos falla. */
+const GRUPOS_TIPO = [
+  { titulo: 'Incendio', ej: 'Casa, vehículo, monte, cables', tipos: {
+    'Incendio estructural': 'Casa, local, bodega u otra construcción.',
+    'Incendio vehicular': 'Carro, moto, lancha u otro vehículo.',
+    'Incendio forestal': 'Monte, rastrojo, pasto o sabana, sin nadie que lo controle.',
+    'Incendio de interfaz': 'Fuego de monte que llega a las casas o las amenaza.',
+    'Incendio en red eléctrica': 'Transformador, cable, poste o lonchera.' } },
+  { titulo: 'Quema', ej: 'De vegetación, basura o llantas', tipos: {
+    'Quema prohibida': 'Vegetación, sin permiso y de menos de 1 hectárea.',
+    'Quema controlada': 'Con permiso y vigilada por quien la prendió.',
+    'Quema de basura o llantas': 'Basura, llantas u otros residuos.' } },
+  { titulo: 'Accidente o rescate de personas', ej: 'Choque, río, altura, persona extraviada', tipos: {
+    'Rescate vehicular': 'Choque, volcamiento u otro accidente de tránsito.',
+    'Rescate en altura': 'Persona en un árbol, torre, techo o andamio.',
+    'Rescate acuático': 'Persona en río, caño, laguna o piscina.',
+    'Búsqueda y rescate': 'Persona extraviada o desaparecida.' } },
+  { titulo: 'Atención de salud', ej: 'Primeros auxilios, traslado', tipos: {
+    'Primeros auxilios': 'Se atendió en el lugar a una persona herida o enferma.',
+    'Traslado': 'Se llevó a una persona al hospital u otro sitio.' } },
+  { titulo: 'Animales y árboles', ej: 'Abejas, árbol caído, animal en riesgo', tipos: {
+    'Atención de árbol caído': 'Sobre una vía, casa o cable, o a punto de caer.',
+    'Atención de abejas / avispas': 'Enjambre o panal.',
+    'Rescate animal': 'Animal atrapado, herido o en riesgo.' } },
+  { titulo: 'Desastre o materiales peligrosos', ej: 'Inundación, vendaval, gas, colapso', tipos: {
+    'Inundación / desastre natural': 'Inundación, creciente, vendaval o deslizamiento.',
+    'Colapso estructural': 'Se cayó una construcción o parte de ella.',
+    'Materiales peligrosos (MATPEL)': 'Fuga o derrame de gas, combustible o químicos.' } },
+  { titulo: 'Otra cosa', ej: 'Solo si no está en ningún grupo', tipos: {
+    'Otra': 'Escriba abajo cuál fue.' } }
+];
+/* Palabras del relato que apuntan a un tipo concreto. Solo preguntan en la revisión. */
+const PISTAS_TIPO = [
+  ['abeja|avispa|enjambre', 'Atención de abejas / avispas'],
+  ['arbol(?:es)? caid[oa]', 'Atención de árbol caído'],
+  ['transformador|lonchera', 'Incendio en red eléctrica'],
+  ['extraviad[oa]', 'Búsqueda y rescate'],
+  ['inundaci|creciente', 'Inundación / desastre natural']
+];
+/* Respuestas de "¿Qué más hubo?" que el tipo ya deja claras. Solo sugiere Sí: un No lo decide la unidad. */
+const SUGIERE_SI = {
+  victimas: ['Rescate vehicular', 'Rescate en altura', 'Rescate acuático', 'Búsqueda y rescate', 'Primeros auxilios', 'Traslado'],
+  danos: ['Incendio estructural', 'Incendio vehicular', 'Colapso estructural', 'Inundación / desastre natural'],
+  afectado: ['Incendio estructural', 'Incendio vehicular']
+};
+/* Con solo estos tipos no hay construcciones ni puentes que contar: esos campos se esconden (nunca si
+   ya traen un dato) y quedan a un toque. */
+const TIPOS_SIN_CONSTRUCCION = ['Incendio vehicular', 'Rescate vehicular', 'Rescate acuático', 'Búsqueda y rescate', 'Primeros auxilios', 'Traslado', 'Rescate animal', 'Atención de abejas / avispas'];
+/* El valor guardado no cambia; solo lo que lee la unidad. */
+const TIPOS_VICTIMA = [['Lesionado', 'Herido'], ['Fallecido', 'Fallecido'], ['Desaparecido', 'Desaparecido'], ['Ileso', 'Rescatado ileso']];
+const CONTADOR_VICTIMA = { Lesionado: 'f_heridos', Fallecido: 'f_muertos', Desaparecido: 'f_desaparecidos' };
+const CAMPOS_VICTIMA = { Lesionado: ['lesiones', 'atencion', 'traslado'], Fallecido: ['lesiones', 'atencion', 'traslado'], Desaparecido: [], Ileso: ['atencion', 'traslado'] };
+const MAPA_INICIO = { centro: [3.8653, -67.9239], zoom: 14 };
 
 const CAUSAS = [
   'Accidental – falla eléctrica', 'Accidental – descuido humano',
@@ -1638,6 +1694,11 @@ const app = {
         history.pushState({ pantalla: this.pantallaActual }, '');
         return;
       }
+      if (this._mapaPin) {
+        this._cerrarMapaPin();
+        history.pushState({ pantalla: this.pantallaActual }, '');
+        return;
+      }
       // Cerrar menús/modales primero
       const userMenu = document.getElementById('userMenu');
       if (userMenu.classList.contains('visible')) {
@@ -2169,6 +2230,8 @@ const app = {
     this.fotosTemp = [null, null, null, null, null, null];
     this.firmas = { afectado: null, comandante: null };
     this.modoUbicacion = 'auto';
+    this._gpsEscribir = false;
+    this._autoDir = {};
 
     this.limpiarFormulario();
     document.getElementById('f_consecutivo').value = 'Se asigna al enviar';
@@ -2213,15 +2276,17 @@ const app = {
 
   inicializarCheckboxes() {
     const clasif = document.getElementById('checkboxClasificacion');
-    clasif.innerHTML = TIPOS_EVENTO.map(t => `
+    clasif.innerHTML = GRUPOS_TIPO.map(g => `
+      <details class="tipo-grupo"><summary><span><b>${app._esc(g.titulo)}</b><small>${app._esc(g.ej)}</small></span><span class="tipo-cuenta"></span></summary>
+      <div class="tipo-lista">${Object.keys(g.tipos).map(t => `
       <label class="checkbox-card">
         <input type="checkbox" value="${app._esc(t)}" data-grupo="clasificacion">
-        <span>${app._esc(ETIQUETA_TIPO[t] || t)}</span>
-      </label>
+        <span><b>${app._esc(ETIQUETA_TIPO[t] || t)}</b><small>${app._esc(g.tipos[t])}</small></span>
+      </label>`).join('')}</div></details>
     `).join('');
     // v6.77: marcar o desmarcar un tipo de fuego en vegetación despliega (o recoge) su apartado.
     clasif.addEventListener('change', (ev) => {
-      if (ev.target && ev.target.matches('[data-grupo="clasificacion"]')) this._actualizarSeccionVegetal();
+      if (ev.target && ev.target.matches('[data-grupo="clasificacion"]')) { this._actualizarSeccionVegetal(); this._pintarTiposElegidos(); }
     });
 
     const causas = document.getElementById('checkboxCausas');
@@ -2233,9 +2298,127 @@ const app = {
     `).join('');
   },
 
+  /* Abre los grupos que tienen algo marcado y muestra arriba lo elegido. */
+  _pintarTiposElegidos(abrir) {
+    const cont = document.getElementById('checkboxClasificacion');
+    const elegidos = [];
+    cont.querySelectorAll('details').forEach(d => {
+      const suyos = [...d.querySelectorAll('input:checked')].map(c => c.value);
+      if (abrir) d.open = suyos.length > 0;
+      d.querySelector('.tipo-cuenta').textContent = suyos.length ? suyos.length + (suyos.length === 1 ? ' marcado' : ' marcados') : '';
+      elegidos.push(...suyos);
+    });
+    const caja = document.getElementById('tiposElegidos');
+    caja.hidden = !elegidos.length;
+    caja.innerHTML = '<span>Marcó:</span>' + elegidos.map(t => '<button type="button" data-t="' + this._esc(t) + '" onclick="app._quitarTipo(this)" aria-label="Quitar ' + this._esc(ETIQUETA_TIPO[t] || t) + '">' + this._esc(ETIQUETA_TIPO[t] || t) + ' <b aria-hidden="true">×</b></button>').join('');
+  },
+
+  _quitarTipo(btn) {
+    const c = [...document.querySelectorAll('[data-grupo="clasificacion"]')].find(x => x.value === btn.dataset.t);
+    if (c) { c.checked = false; c.dispatchEvent(new Event('change', { bubbles: true })); }
+    this._programarAutoguardado();
+  },
+
+  // ==================== MARCAR EL LUGAR EN EL MAPA ====================
+  /* El pin está fijo en el centro y se mueve el mapa: con guantes o pantalla pequeña es más fácil que
+     acertarle a un punto. */
+  _abrirMapaPin() {
+    if (this._mapaPin) return;
+    if (typeof L === 'undefined') { this.toast('El mapa no cargó. Use el GPS o escriba las coordenadas.', 'error'); return; }
+    const modal = document.createElement('div');
+    modal.className = 'cbvi-modal-js mapa-pin';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', 'Marcar el lugar en el mapa');
+    modal.innerHTML = '<div class="mapa-pin-caja"><p class="mapa-pin-guia">Mueva el mapa hasta que la <b>punta del pin rojo</b> quede en el lugar del incidente.</p>'
+      + '<div class="mapa-pin-lienzo"><div class="mapa-pin-mapa"></div>'
+      + '<svg class="mapa-pin-marca" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 24S3.5 14.6 3.5 8.5a8.5 8.5 0 0 1 17 0C20.5 14.6 12 24 12 24z" fill="#c1121f" stroke="#fff" stroke-width="1.2"/><circle cx="12" cy="8.5" r="3" fill="#fff"/></svg></div>'
+      + '<p class="mapa-pin-aviso" role="status" hidden></p>'
+      + '<button type="button" class="mapa-pin-yo" onclick="app._mapaPinMiUbicacion()">Ir a donde estoy</button>'
+      + '<div class="mapa-pin-botones"><button type="button" class="btn btn-secundario" onclick="app._cerrarMapaPin()">Cancelar</button>'
+      + '<button type="button" class="btn btn-primary" onclick="app._usarMapaPin()">Usar este punto</button></div></div>';
+    document.body.appendChild(modal);
+    const g = this._gpsDelFormulario(), est = this._estacionCoord();
+    const inicio = g ? [g.lat, g.lng] : (est || MAPA_INICIO.centro);
+    const mapa = L.map(modal.querySelector('.mapa-pin-mapa')).setView(inicio, g ? 17 : (est ? 15 : MAPA_INICIO.zoom));
+    const calles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' });
+    const satelite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, maxNativeZoom: 17, attribution: 'Imágenes © Esri' });
+    calles.addTo(mapa);
+    L.control.layers({ 'Calles': calles, 'Satélite': satelite }, null, { position: 'topright', collapsed: false }).addTo(mapa);
+    calles.on('tileerror', () => this._avisoMapaPin('El mapa no se puede cargar sin internet. Use el GPS si está en el lugar.'));
+    mapa.on('click', e => mapa.panTo(e.latlng));
+    this._mapaPin = { modal, mapa };
+    setTimeout(() => { if (this._mapaPin) mapa.invalidateSize(); }, 60);
+    if (!navigator.onLine) this._avisoMapaPin('Sin internet el mapa no se ve. Use el GPS si está en el lugar, o márquelo cuando tenga señal.');
+    if (!g && !est) this._mapaPinMiUbicacion();
+  },
+
+  _avisoMapaPin(texto) {
+    if (!this._mapaPin) return;
+    const p = this._mapaPin.modal.querySelector('.mapa-pin-aviso');
+    p.textContent = texto;
+    p.hidden = false;
+  },
+
+  _mapaPinMiUbicacion() {
+    if (!navigator.geolocation) { this._avisoMapaPin('Este teléfono no permite usar la ubicación.'); return; }
+    navigator.geolocation.getCurrentPosition(
+      pos => { if (this._mapaPin) this._mapaPin.mapa.setView([pos.coords.latitude, pos.coords.longitude], 17); },
+      () => this._avisoMapaPin('No se pudo tomar su ubicación. Mueva el mapa con el dedo.'),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
+  },
+
+  _cerrarMapaPin() {
+    const m = this._mapaPin;
+    if (!m) return;
+    this._mapaPin = null;
+    try { m.mapa.remove(); } catch (e) {}
+    this._cerrarModalJS(m.modal);
+  },
+
+  _usarMapaPin() {
+    const m = this._mapaPin;
+    if (!m) return;
+    if (m.mapa.getZoom() < 14) { this._avisoMapaPin('Acerque más el mapa para que el punto quede bien ubicado.'); return; }
+    const c = m.mapa.getCenter().wrap();
+    this._cerrarMapaPin();
+    this._gpsEscribir = false;
+    this.modoUbicacion = 'manual';
+    document.getElementById('f_lat_manual').value = c.lat.toFixed(6);
+    document.getElementById('f_lng_manual').value = c.lng.toFixed(6);
+    this.actualizarUIGPS();
+    document.getElementById('gpsCoords').textContent = c.lat.toFixed(6) + ', ' + c.lng.toFixed(6) + ' (marcado en el mapa)';
+    this._previewCoordsManual();
+    this.autoCompletarDireccion(c.lat, c.lng);
+    this.actualizarProgreso();
+    this._programarAutoguardado();
+  },
+
+  _gpsDelFormulario() {
+    if (this.modoUbicacion === 'manual') {
+      const c = this._leerCoordsManual();
+      if (c.latOk && c.lngOk) return { lat: c.lat, lng: c.lng };
+    }
+    const g = (this.reporteActual || {}).gps;
+    return g && isFinite(g.lat) && isFinite(g.lng) ? g : null;
+  },
+
+  _enColombia(lat, lng) { return lat >= -4.5 && lat <= 13.6 && lng >= -82 && lng <= -66; },
+
+  /* Dos errores de digitación que daban un punto válido en otro continente: el teclado numérico de
+     muchos Android no trae el signo menos, y la latitud y la longitud escritas al revés. */
+  _corregirCoords(lat, lng) {
+    if (isNaN(lat) || isNaN(lng) || this._enColombia(lat, lng)) return [lat, lng, false];
+    const otra = [[lat, -lng], [lng, lat], [lng, -lat]].find(p => this._enColombia(p[0], p[1]));
+    return otra ? [otra[0], otra[1], true] : [lat, lng, false];
+  },
+
   // ==================== GPS Y AUTO-COMPLETADO ====================
   modoGPS(modo) {
+    // Si ya había un punto marcado o escrito, abrir las casillas no puede cambiarlo por la lectura del GPS.
+    const yaPuesto = this.modoUbicacion === 'manual' && !!document.getElementById('f_lat_manual').value.trim();
     this.modoUbicacion = modo;
+    this._gpsEscribir = modo === 'manual';
     this.actualizarUIGPS();
     if (modo === 'auto') {
       this.capturarGPS();
@@ -2243,8 +2426,8 @@ const app = {
       if (box) { box.style.display = 'none'; box.innerHTML = ''; }
     } else {
       const coords = document.getElementById('gpsCoords');
-      coords.textContent = 'Modo manual — escriba las coordenadas abajo';
-      if (this.reporteActual?.gps) {
+      coords.textContent = 'Escriba las coordenadas abajo';
+      if (!yaPuesto && this.reporteActual?.gps) {
         document.getElementById('f_lat_manual').value = this.reporteActual.gps.lat || '';
         document.getElementById('f_lng_manual').value = this.reporteActual.gps.lng || '';
       }
@@ -2259,12 +2442,13 @@ const app = {
     const btnActualizar = document.getElementById('btnGpsActualizar');
 
     card.classList.remove('manual', 'error');
+    card.classList.toggle('escribir', this.modoUbicacion === 'manual' && !!this._gpsEscribir);
     btnAuto.classList.remove('activo');
     btnManual.classList.remove('activo');
 
     if (this.modoUbicacion === 'manual') {
       card.classList.add('manual');
-      btnManual.classList.add('activo');
+      if (this._gpsEscribir) btnManual.classList.add('activo');
       btnActualizar.style.display = 'none';
       const detalles = document.getElementById('gpsDetalles');
       if (detalles) detalles.style.display = 'none';
@@ -2364,8 +2548,10 @@ const app = {
       lat = this._numDesdeCoord(latTxt);
       lng = this._numDesdeCoord(lngTxt);
     }
+    let corregida = false;
+    [lat, lng, corregida] = this._corregirCoords(lat, lng);
     return {
-      lat, lng,
+      lat, lng, corregida,
       latOk: !isNaN(lat) && lat >= -90 && lat <= 90,
       lngOk: !isNaN(lng) && lng >= -180 && lng <= 180,
       hayTexto: !!(latTxt || lngTxt)
@@ -2387,7 +2573,7 @@ const app = {
       box.className = 'gps-preview ok';
       box.innerHTML = '<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0z"/><circle cx="12" cy="10" r="2.5"/></svg> <b>Así se guardará el pin:</b><br>' +
         `🌐 <span class="val">${c.lat.toFixed(6)}, ${c.lng.toFixed(6)}</span><br>` +
-        `📐 <span class="val">${gms}</span>`;
+        `📐 <span class="val">${gms}</span>` + (c.corregida ? '<br>Se acomodó el signo o el orden para que quede en Colombia.' : '');
     } else {
       box.className = 'gps-preview err';
       let msg;
@@ -2431,6 +2617,7 @@ const app = {
 
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        if (this.modoUbicacion !== 'auto') return;   // ya marcó el lugar a mano mientras el GPS buscaba
         const lat = pos.coords.latitude;
         const lng = pos.coords.longitude;
         const acc = pos.coords.accuracy;
@@ -2443,7 +2630,7 @@ const app = {
         const gmsTexto = `${gmsLat} ${gmsLng}`;
 
         // Resumen breve
-        coords.textContent = `${lat.toFixed(6)}, ${lng.toFixed(6)} (±${Math.round(acc)}m)`;
+        coords.textContent = `${lat.toFixed(6)}, ${lng.toFixed(6)} (±${Math.round(acc)}m)` + (acc > 100 ? ' — poco precisa: márquelo en el mapa' : '');
 
         // Detalles completos
         if (detalles) {
@@ -2475,10 +2662,11 @@ const app = {
         this.actualizarProgreso();
       },
       (err) => {
+        if (this.modoUbicacion !== 'auto') return;
         const msgs = {
-          1: 'Permiso denegado. Active GPS en su celular o use modo manual.',
-          2: 'Sin señal GPS. Salga al exterior o use modo manual.',
-          3: 'Tiempo agotado. Reintente o use modo manual.'
+          1: 'El teléfono no dio permiso de ubicación. Márquelo en el mapa.',
+          2: 'Sin señal GPS. Salga al exterior o márquelo en el mapa.',
+          3: 'El GPS tardó demasiado. Reintente o márquelo en el mapa.'
         };
         coords.textContent = msgs[err.code] || 'Error de GPS';
         card.classList.add('error');
@@ -2547,6 +2735,11 @@ const app = {
       const referenciaInput = document.getElementById('f_referencia');
 
       let huboCambio = false;
+      // Lo que llenó la app para el punto anterior se vuelve a llenar; lo que escribió la unidad no se toca.
+      const autos = { direccionInput, barrioInput, localidadInput, referenciaInput }, previo = this._autoDir || {};
+      Object.keys(autos).forEach(k => { if (previo[k] && autos[k].value === previo[k]) autos[k].value = ''; });
+      const antes = {};
+      Object.keys(autos).forEach(k => { antes[k] = autos[k].value; });
 
       // Solo llenar si están vacíos (no sobrescribir lo que el bombero ya escribió)
       if (!direccionInput.value) {
@@ -2580,6 +2773,8 @@ const app = {
         referenciaInput.value = data.display_name;
         huboCambio = true;
       }
+      this._autoDir = {};
+      Object.keys(autos).forEach(k => { if (autos[k].value !== antes[k]) this._autoDir[k] = autos[k].value; });
 
       const aviso = document.getElementById('autoCompletarInfo');
       if (huboCambio) {
@@ -2847,7 +3042,7 @@ const app = {
       <div class="campo">
         <label>Responsable / Maquinista</label>
         <div class="nombre-con-ci">
-          <input type="text" data-campo="responsable" list="rosterBomberos" placeholder="Nombre del bombero a cargo (escriba inicial)" oninput="app.recalcularPersonal()">
+          <input type="text" data-campo="responsable" list="rosterBomberos" placeholder="Nombre del bombero a cargo (escriba inicial)" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
           <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
         </div>
       </div>
@@ -2880,6 +3075,7 @@ const app = {
       div.dataset.cantidad = datos.cantidad != null ? String(datos.cantidad) : '';
       div.dataset.codigo = datos.codigo || '';
       div.querySelector('[data-campo="responsable"]').value = datos.responsable || '';
+      this._revisarNombre(div.querySelector('[data-campo="responsable"]'));
       if (datos.personal && Array.isArray(datos.personal)) {
         datos.personal.forEach(nombre => this.agregarBomberoConNombre(div, nombre));
       }
@@ -2903,11 +3099,12 @@ const app = {
     const item = document.createElement('div');
     item.className = 'item-personal';
     item.innerHTML = `
-      <input type="text" list="rosterBomberos" placeholder="Nombre del tripulante (escriba inicial)" value="${app._esc(String(nombre || ''))}" oninput="app.recalcularPersonal()">
+      <input type="text" list="rosterBomberos" placeholder="Nombre del tripulante (escriba inicial)" value="${app._esc(String(nombre || ''))}" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
       <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
       <button type="button" class="quitar-personal" onclick="this.parentElement.remove(); app.recalcularPersonal();"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
     `;
     lista.appendChild(item);
+    if (nombre) this._revisarNombre(item.querySelector('input'));
     this.recalcularPersonal();
   },
 
@@ -3014,6 +3211,74 @@ const app = {
       modal.querySelector('#_caCancel').onclick = () => fin(false);
       modal.querySelector('#_caOk').onclick = () => fin(true);
     });
+  },
+
+  /* Nombre de la base que corresponde a lo escrito. Exacto (sin contar tildes ni mayúsculas) o ''. */
+  _nombreDeBase(texto) {
+    const n = this._normFuerte(texto);
+    return n ? (this._rosterVigente().find(x => this._normFuerte(x) === n) || '') : '';
+  },
+
+  /* Hasta 3 nombres de la base parecidos a lo escrito: tolera nombres incompletos, en otro orden y
+     una o dos letras cambiadas. Nunca reemplaza solo: la unidad elige. */
+  _sugerirNombres(texto) {
+    const partes = s => this._normFuerte(s).split(/[^A-Z0-9]+/).filter(x => x.length > 1);
+    const distancia = (a, b) => {
+      let fila = Array.from({ length: b.length + 1 }, (_, j) => j);
+      for (let i = 1; i <= a.length; i++) {
+        const nueva = [i];
+        for (let j = 1; j <= b.length; j++) nueva[j] = Math.min(fila[j] + 1, nueva[j - 1] + 1, fila[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        fila = nueva;
+      }
+      return fila[b.length];
+    };
+    const parecido = (a, b) => {
+      if (a === b) return 3;
+      const corto = Math.min(a.length, b.length);
+      if (corto >= 3 && (a.startsWith(b) || b.startsWith(a))) return 2;
+      return corto >= 4 && distancia(a, b) <= (corto >= 7 ? 2 : 1) ? 2 : 0;
+    };
+    const q = partes(texto);
+    if (!q.length) return [];
+    return this._rosterVigente().map(nombre => {
+      const libres = partes(nombre);
+      let puntos = 0, aciertos = 0;
+      q.forEach(a => {
+        let mejor = 0, cual = -1;
+        libres.forEach((b, i) => { const p = parecido(a, b); if (p > mejor) { mejor = p; cual = i; } });
+        if (cual >= 0) { puntos += mejor; aciertos++; libres.splice(cual, 1); }
+      });
+      return { nombre, puntos, vale: aciertos >= 2 || aciertos / q.length > 0.6 };
+    }).filter(x => x.vale).sort((a, b) => b.puntos - a.puntos).slice(0, 3).map(x => x.nombre);
+  },
+
+  /* Al salir de un campo de personal: si cruza con la base queda escrito igual que allá; si no,
+     ofrece los nombres parecidos ahí mismo. */
+  _revisarNombre(input) {
+    const caja = input.closest('.item-personal') || input.closest('.campo');
+    const viejo = caja.querySelector('.nombre-aviso');
+    if (viejo) viejo.remove();
+    input.classList.remove('nombre-ok', 'nombre-duda');
+    if (!input.value.trim() || !this._rosterVigente().length) return;
+    const exacto = this._nombreDeBase(input.value);
+    if (exacto) { input.value = exacto; input.classList.add('nombre-ok'); this.recalcularPersonal(); return; }
+    input.classList.add('nombre-duda');
+    const sug = this._sugerirNombres(input.value);
+    const aviso = document.createElement('div');
+    aviso.className = 'nombre-aviso';
+    aviso.setAttribute('role', 'status');
+    aviso.innerHTML = '<p>' + (sug.length ? 'Ese nombre no está en la base. ¿Es alguno de estos?' : 'Ese nombre no está en la base. Revise cómo está escrito.') + '</p>'
+      + sug.map(n => '<button type="button" data-nombre="' + this._esc(n) + '" onclick="app._elegirNombre(this)">' + this._esc(n) + '</button>').join('')
+      + '<small>Si es de otra institución, déjelo así.</small>';
+    caja.appendChild(aviso);
+  },
+
+  _elegirNombre(btn) {
+    const caja = btn.closest('.item-personal') || btn.closest('.campo');
+    const input = caja.querySelector('input');
+    input.value = btn.dataset.nombre;
+    this._revisarNombre(input);
+    this._programarAutoguardado();
   },
 
   // v5.63 (BUG anti-tontos): revisa los nombres del personal del reporte contra
@@ -3131,28 +3396,70 @@ const app = {
     const cont = document.getElementById('tablaVictimas');
     const div = document.createElement('div');
     div.className = 'fila';
+    const cuenta = t => cont.querySelectorAll('.fila[data-estado="' + t + '"]').length;
+    const tipo = datos ? String(datos.tipo || '')
+      : (Object.keys(CONTADOR_VICTIMA).find(t => +document.getElementById(CONTADOR_VICTIMA[t]).value > cuenta(t)) || '');
+    const opciones = TIPOS_VICTIMA.some(x => x[0] === tipo) || !tipo ? TIPOS_VICTIMA : TIPOS_VICTIMA.concat([[tipo, tipo]]);
     div.innerHTML = `
-      <button class="quitar-fila" onclick="this.parentElement.remove()"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
-      <div class="campo-fila">
-        <div class="campo"><label>Nombre</label><input type="text" data-campo="nombre" placeholder="Nombre de la víctima"></div>
-        <div class="campo"><label>Edad</label><input type="number" data-campo="edad" min="0"></div>
-      </div>
+      <button class="quitar-fila" onclick="app._quitarVictima(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       <div class="campo">
-        <label>Tipo</label>
-        <select data-campo="tipo">
-          <option>Lesionado</option><option>Fallecido</option><option>Ileso</option>
+        <label>¿Cómo está la persona?</label>
+        <select data-campo="tipo" onchange="app._cambioTipoVictima(this)">
+          <option value="">-- Seleccione --</option>
+          ${opciones.map(x => '<option value="' + app._esc(x[0]) + '">' + app._esc(x[1]) + '</option>').join('')}
         </select>
+      </div>
+      <div class="campo-fila">
+        <div class="campo"><label>Nombre</label><input type="text" data-campo="nombre" placeholder="Si no se sabe: Sin identificar"></div>
+        <div class="campo"><label>Edad</label><input type="number" data-campo="edad" min="0"></div>
       </div>
       <div class="campo"><label>Lesiones</label><input type="text" data-campo="lesiones" placeholder="Ej. quemaduras de 2do grado"></div>
       <div class="campo"><label>Atención brindada</label><input type="text" data-campo="atencion" placeholder="Ej. primeros auxilios, oxígeno"></div>
-      <div class="campo"><label>Trasladado a</label><input type="text" data-campo="traslado" placeholder="Ej. Hospital Manuel Elkin Patarroyo"></div>
+      <div class="campo"><label>Trasladado a</label><input type="text" data-campo="traslado" placeholder="Ej. Hospital. Si no hubo traslado, déjelo vacío"></div>
     `;
     cont.appendChild(div);
     if (datos) {
       div.querySelectorAll('[data-campo]').forEach(inp => {
         if (datos[inp.dataset.campo] !== undefined) inp.value = datos[inp.dataset.campo];
       });
-    }
+    } else div.querySelector('[data-campo="tipo"]').value = tipo;
+    div.dataset.estado = tipo;
+    this._camposVictima(div);
+  },
+
+  /* El número de arriba sigue a la lista: sube al agregar y baja al quitar. Si la unidad escribió un
+     número mayor (hay heridos sin anotar uno por uno), se respeta. `antes` = cuántos había en la lista. */
+  _ajustarContadorVictima(tipo, antes) {
+    const el = document.getElementById(CONTADOR_VICTIMA[tipo]);
+    if (!el) return;
+    const hay = document.querySelectorAll('#tablaVictimas .fila[data-estado="' + tipo + '"]').length;
+    const n = +el.value || 0;
+    if (n < hay || n === antes) el.value = hay;
+  },
+
+  _camposVictima(fila) {
+    const ver = CAMPOS_VICTIMA[fila.dataset.estado] || [];
+    ['lesiones', 'atencion', 'traslado'].forEach(c => {
+      const inp = fila.querySelector('[data-campo="' + c + '"]');
+      inp.closest('.campo').hidden = !ver.includes(c) && !inp.value.trim();
+    });
+  },
+
+  _cambioTipoVictima(sel) {
+    const fila = sel.closest('.fila'), viejo = fila.dataset.estado;
+    const cuenta = t => document.querySelectorAll('#tablaVictimas .fila[data-estado="' + t + '"]').length;
+    const antesViejo = cuenta(viejo), antesNuevo = cuenta(sel.value);
+    fila.dataset.estado = sel.value;
+    this._ajustarContadorVictima(viejo, antesViejo);
+    this._ajustarContadorVictima(sel.value, antesNuevo);
+    this._camposVictima(fila);
+  },
+
+  _quitarVictima(btn) {
+    const fila = btn.closest('.fila'), tipo = fila.dataset.estado;
+    const antes = document.querySelectorAll('#tablaVictimas .fila[data-estado="' + tipo + '"]').length;
+    fila.remove();
+    this._ajustarContadorVictima(tipo, antes);
   },
 
   agregarOrg(datos) {
@@ -3277,7 +3584,7 @@ const app = {
     r.operadorTel = this.usuario?.telefono || '';
 
     r.firmas = { ...this.firmas };
-    if (this._pasosActivo) r._pasos = { paso: this._paso, resp: { ...this._pasosResp } };
+    if (this._pasosActivo) r._pasos = { paso: this._paso, resp: { ...this._pasosResp }, sug: { ...this._pasosSug } };
     return r;
   },
 
@@ -3435,6 +3742,8 @@ const app = {
     // Redibujar las firmas guardadas en los canvas (fix bug firma vacía al editar)
     this.redibujarFirmasGuardadas();
     this.modoUbicacion = r.gpsManual ? 'manual' : 'auto';
+    this._gpsEscribir = false;
+    this._autoDir = {};
     this.actualizarUIGPS();
 
     if (r.gps) {
@@ -3475,6 +3784,7 @@ const app = {
   // ==================== REPORTE POR PASOS ====================
   _pasosActivo: false,
   _pasosResp: {},
+  _pasosSug: {},
   _paso: 'tipo',
 
   _pasosIniciar() {
@@ -3483,6 +3793,8 @@ const app = {
       const g = r._pasos || {};
       this._pasosId = r.id;
       this._pasosResp = Object.assign({}, g.resp);
+      this._pasosSug = Object.assign({}, g.sug);
+      this._verMasDanos = false;
       this._paso = g.paso || 'tipo';
       this._pasoVolver = false;
     }
@@ -3521,7 +3833,46 @@ const app = {
 
   _pasosLista() { return PASOS_FORM.filter(p => !p.si || this._pasosResp[p.si] === 'si'); },
 
+  /* Al llegar a "¿Qué más hubo?" deja en Sí lo que el tipo ya dice. Si cambió el tipo, retira la
+     sugerencia que nadie confirmó. Lo que la unidad respondió no se toca. */
+  _pasosSugerir() {
+    const r = this.leerFormulario();
+    PREGUNTAS_FORM.forEach(p => {
+      const aplica = (SUGIERE_SI[p.k] || []).some(t => r.clasificacion.includes(t));
+      if (aplica && !this._pasosResp[p.k]) { this._pasosResp[p.k] = 'si'; this._pasosSug[p.k] = true; }
+      else if (!aplica && this._pasosSug[p.k]) {
+        delete this._pasosSug[p.k];
+        if (!this._pasoTieneDatos(p.k, r)) delete this._pasosResp[p.k];
+      }
+    });
+    this._pasosPintarPreguntas();
+  },
+
+  /* En Daños, con un tipo que no toca construcciones, viviendas y puentes quedan a un toque. */
+  _pasosCamposDanos() {
+    const tipos = [...document.querySelectorAll('[data-grupo="clasificacion"]:checked')].map(c => c.value);
+    const sobra = tipos.length > 0 && tipos.every(t => TIPOS_SIN_CONSTRUCCION.includes(t));
+    let escondidos = 0;
+    ['f_viv_destruidas', 'f_viv_averiadas', 'f_puentes', 'f_areas_afectadas'].forEach(id => {
+      const el = document.getElementById(id), lleno = el.type === 'number' ? +el.value > 0 : !!el.value.trim();
+      const esconder = sobra && !lleno && !this._verMasDanos;
+      el.closest('.campo').classList.toggle('paso-no', esconder);
+      if (esconder) escondidos++;
+    });
+    document.getElementById('btnMasDanos').hidden = !escondidos;
+  },
+
+  _pasosMasDanos() { this._verMasDanos = true; this._pasosCamposDanos(); },
+
+  _ponerAhora(id) {
+    const el = document.getElementById(id);
+    el.value = this.fechaLocalISO(new Date());
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    this._programarAutoguardado();
+  },
+
   _pasosIr(id) {
+    if (id === 'aplica') this._pasosSugerir();
     const lista = this._pasosLista();
     const paso = lista.find(p => p.id === id) || lista.find(p => p.id === 'aplica');
     this._paso = paso.id;
@@ -3533,6 +3884,7 @@ const app = {
     const ha = document.getElementById('f_hectareas');
     const conArea = [...f.querySelectorAll('[data-grupo="clasificacion"]:checked')].some(c => TIPOS_CON_AREA.includes(c.value));
     ha.closest('.campo').classList.toggle('paso-no', !conArea && !(+ha.value > 0));
+    if (paso.id === 'danos') this._pasosCamposDanos();
     document.getElementById('toast').classList.remove('visible');   // el aviso era del paso anterior
     f.classList.remove('ver-ayuda');
     f.classList.toggle('paso-final', paso.id === 'revisar');
@@ -3571,7 +3923,7 @@ const app = {
 
   _pasosFaltantes(id, r) {
     const f = [];
-    if (id === 'tipo' && !r.clasificacion.length && !r.clasificacionOtra.trim()) f.push(['f_clasif_otra', 'el tipo de incidente']);
+    if (id === 'tipo' && !r.clasificacion.length && !r.clasificacionOtra.trim()) f.push(['checkboxClasificacion', 'marcar el tipo de incidente']);
     if (id === 'cuando' && !r.fechaLlamada) f.push(['f_fecha_llamada', 'la fecha de la llamada']);
     if (id === 'donde' && !r.direccion.trim()) f.push(['f_direccion', 'la dirección']);
     if (id === 'donde' && !r.barrio.trim()) f.push(['f_barrio', 'el barrio, vereda o comunidad']);
@@ -3599,6 +3951,8 @@ const app = {
           + choques.map(h => '• ' + this._esc(h.texto)).join('<br><br>'), 'Seguir así', 'Corregir');
         if (!seguir) return;
       }
+      // Antes de llenar lo demás: si ya está reportado, que no pierda el tiempo.
+      if (id === 'donde' && !(await this._confirmarNoRepetido(r))) { await this._dejarPorRepetido(r); return; }
       const lista = this._pasosLista();
       const sig = lista[lista.findIndex(p => p.id === id) + 1];
       destino = this._pasoVolver ? 'revisar' : sig.id;
@@ -3623,7 +3977,7 @@ const app = {
 
   _pasosPintarPreguntas() {
     document.getElementById('pasoPreguntas').innerHTML = PREGUNTAS_FORM.map(p =>
-      '<div class="paso-preg" id="preg_' + p.k + '"><p id="pregt_' + p.k + '">' + this._esc(p.q) + '</p><div role="group" aria-labelledby="pregt_' + p.k + '">'
+      '<div class="paso-preg" id="preg_' + p.k + '"><p id="pregt_' + p.k + '">' + this._esc(p.q) + '</p>' + (this._pasosSug[p.k] ? '<small class="paso-sug">Marcado por el tipo de incidente. Cámbielo si no fue así.</small>' : '') + '<div role="group" aria-labelledby="pregt_' + p.k + '">'
       + [['si', 'Sí'], ['no', 'No']].map(o => '<button type="button" data-k="' + p.k + '" data-v="' + o[0] + '" aria-pressed="' + (this._pasosResp[p.k] === o[0]) + '" onclick="app._pasosResponder(this)">' + o[1] + '</button>').join('')
       + '</div></div>').join('');
   },
@@ -3655,6 +4009,9 @@ const app = {
       this._pasoVaciar(k);
     }
     this._pasosResp[k] = v;
+    delete this._pasosSug[k];
+    const sug = btn.closest('.paso-preg').querySelector('.paso-sug');
+    if (sug) sug.remove();
     btn.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
     btn.closest('.paso-preg').classList.remove('cbvi-campo-error');
     this._pasosBarra();
@@ -3693,6 +4050,7 @@ const app = {
     if (tipos.includes('Búsqueda y rescate') && vacio(r.clasificacionOtra)) choque('tipo', 'Marcó Búsqueda y rescate: escriba en "Otra" la modalidad (persona extraviada, acuática, etc.).');
     else if (tipos.includes('Otra') && vacio(r.clasificacionOtra)) choque('tipo', 'Marcó "Otra": escriba cuál fue.');
     this._avisosVegetacion(r).forEach(a => choque('tipo', a));
+    if (tipos.length > 3) choque('tipo', 'Marcó ' + tipos.length + ' tipos. Deje solo los que de verdad ocurrieron.');
     if (r.hectareas > 0 && !de(TIPOS_CON_AREA).length) choque('tipo', 'Hay ' + this._fmtCO(r.hectareas) + ' ha anotadas, pero el tipo marcado no es de fuego en vegetación.', 'hectareas');
 
     this._horasFueraDeOrden(r).forEach(m => choque('cuando', 'La hora de ' + m.nombre.toLowerCase() + ' quedó antes que la de ' + m.antesDe.toLowerCase() + '.'));
@@ -3702,7 +4060,8 @@ const app = {
     const sinHora = [['salida', r.fechaSalida], ['llegada', r.fechaLlegada], ['cierre', r.fechaCierre]].filter(x => vacio(x[1])).map(x => x[0]);
     if (sinHora.length) dato('cuando', 'Sin hora de ' + sinHora.join(', ') + ': no se pueden calcular los tiempos de respuesta.');
 
-    if (!r.gps) dato('donde', 'Sin coordenadas: el incidente no saldrá en el mapa.');
+    if (!r.gps) dato('donde', 'Sin coordenadas: el incidente no saldrá en el mapa. Puede marcarlo moviendo el mapa.');
+    else if (!this._enColombia(+r.gps.lat, +r.gps.lng)) choque('donde', 'El punto marcado queda fuera de Colombia.');
     const telMalo = v => { const n = String(v || '').replace(/\D/g, '').replace(/^57(?=\d{10}$)/, '').length; return !vacio(v) && n !== 7 && n !== 10; };
     if (telMalo(r.reportaTel)) choque('aviso', 'El teléfono de quien avisó no tiene 10 dígitos (o 7 si es fijo).');
     if (vacio(r.condiciones)) dato('relato', 'No contó qué encontraron al llegar.');
@@ -3722,7 +4081,12 @@ const app = {
     if ((desconocidos || []).length) choque('equipo', 'No están en la base de bomberos: ' + desconocidos.join(', ') + '. Un nombre mal escrito duplica datos en Operatividad.');
     if (vacio(r.acciones)) choque('acciones', 'No contó qué se hizo para atender el incidente.');
 
+    if (recursos.some(x => vacio(x.recurso) && !vacio(x.responsable))) dato('equipo', 'Hay personal sin vehículo elegido. Si no fueron en vehículo, elija Personal.');
     const relato = [r.narrativa, r.condiciones, r.acciones].join('. ');
+    if (tipos.length) PISTAS_TIPO.forEach(x => {
+      const p = tipos.includes(x[1]) || tipos.includes('Otra') ? '' : this._relatoMenciona(relato, x[0]);
+      if (p) choque('tipo', 'El relato menciona "' + p + '", pero no marcó "' + x[1] + '". ¿Es el tipo correcto?');
+    });
     if (resp.victimas === 'no') {
       const t = de(['Primeros auxilios', 'Traslado', 'Rescate vehicular', 'Rescate en altura', 'Rescate acuático', 'Búsqueda y rescate']);
       if (t.length) choque('aplica', 'Marcó ' + t.join(', ') + ', pero respondió que no hubo personas heridas ni rescatadas.');
@@ -3744,11 +4108,16 @@ const app = {
     const blanca = f => Object.keys(f).every(k => k === 'tipo' || vacio(f[k]));
     if (resp.victimas === 'si' && !datos('victimas')) choque('victimas', 'Respondió que sí hubo víctimas, pero no anotó ninguna.');
     if (v.some(blanca)) choque('victimas', 'Hay una víctima en blanco: complétela o quítela.');
-    [['Lesionado', r.heridos, 'heridos'], ['Fallecido', r.muertos, 'muertos']].forEach(x => {
+    [['Lesionado', r.heridos, 'heridos'], ['Fallecido', r.muertos, 'fallecidos'], ['Desaparecido', r.desaparecidos, 'desaparecidos']].forEach(x => {
       const n = v.filter(f => f.tipo === x[0] && !blanca(f)).length;
       if (n > x[1] || (v.length && n < x[1])) choque('victimas', 'Puso ' + x[1] + ' ' + x[2] + ', pero en la lista hay ' + n + '.');
     });
-    if (!v.length && (r.heridos || r.muertos)) dato('victimas', 'Hay heridos o muertos en los números, pero nadie en la lista.');
+    if (v.some(f => !blanca(f) && vacio(f.tipo))) choque('victimas', 'Falta marcar cómo está una de las personas.');
+    if (!v.length && (r.heridos || r.muertos || r.desaparecidos)) dato('victimas', 'Hay personas en los números, pero nadie en la lista.');
+    v.filter(f => !blanca(f)).forEach(f => {
+      const falta = [['nombre', 'el nombre'], ['edad', 'la edad']].concat(f.tipo === 'Lesionado' ? [['lesiones', 'las lesiones'], ['atencion', 'la atención brindada']] : []).filter(x => vacio(f[x[0]])).map(x => x[1]);
+      if (falta.length) dato('victimas', (vacio(f.nombre) ? 'A una víctima' : 'A ' + f.nombre) + ' le falta: ' + falta.join(', ') + '.');
+    });
     if (resp.victimas === 'si' && tipos.includes('Traslado') && !v.some(f => !vacio(f.traslado))) choque('victimas', 'Marcó Traslado: anote a dónde llevaron a la persona.');
 
     if (resp.danos === 'si' && !datos('danos')) choque('danos', 'Respondió que sí hubo daños, pero todo está en cero.');
@@ -3757,6 +4126,7 @@ const app = {
     if (resp.afectado === 'si') {
       if (vacio(r.afectadoNombre)) choque('afectado', 'Falta el nombre del propietario o responsable.');
       if (telMalo(r.afectadoCel)) choque('afectado', 'El celular del responsable no tiene 10 dígitos.');
+      if (vacio(r.afectadoCC) || vacio(r.afectadoCel)) dato('afectado', 'Falta la cédula o el celular del responsable.');
       if (!(r.firmas && r.firmas.afectado)) dato('afectado', 'Sin firma del propietario o responsable.');
     }
 
@@ -3785,7 +4155,7 @@ const app = {
       equipo: junta([n(r.recursos.length, 'recurso', 'recursos'), n(r.totalPersonal, 'persona', 'personas')]),
       acciones: corto(r.acciones),
       aplica: PREGUNTAS_FORM.filter(p => this._pasosResp[p.k] === 'si').length + ' de ' + PREGUNTAS_FORM.length + ' con Sí',
-      victimas: junta([n(r.heridos, 'herido', 'heridos'), n(r.muertos, 'muerto', 'muertos'), n(r.desaparecidos, 'desaparecido', 'desaparecidos'), n(r.victimas.length, 'en la lista', 'en la lista')]),
+      victimas: junta([n(r.heridos, 'herido', 'heridos'), n(r.muertos, 'fallecido', 'fallecidos'), n(r.desaparecidos, 'desaparecido', 'desaparecidos'), n(r.victimas.length, 'en la lista', 'en la lista')]),
       danos: junta([n(r.personasAfectadas, 'persona', 'personas'), n(r.viviendasDestruidas + r.viviendasAveriadas, 'vivienda', 'viviendas'), corto(r.areasAfectadas)]),
       afectado: r.afectadoNombre, causa: corto(r.causas.join(', ') || r.causaProbable),
       orgs: corto(r.organizaciones.map(o => o.entidad).filter(Boolean).join(', ')),
@@ -3815,6 +4185,77 @@ const app = {
     document.getElementById('f_veg_area').value = '';
     this._programarAutoguardado();
     this._pasosPintarRevision();
+  },
+
+  // ==================== ¿ESTE INCIDENTE YA SE REPORTÓ? ====================
+  _datosParecido(r) {
+    const limpio = s => this._normFuerte(s).replace(/[^A-Z0-9]/g, '');
+    const g = r.gps || {};
+    const t = String(this._isoADatetimeLocal(r.fechaLlamada) || '').slice(0, 16);
+    return { t: t ? Date.parse(t + ':00Z') : NaN, tipos: (r.clasificacion || []).filter(x => x !== 'Otra'), dir: limpio(r.direccion), barrio: limpio(r.barrio),
+      lat: g.lat == null ? NaN : Number(g.lat), lng: g.lng == null ? NaN : Number(g.lng) };
+  },
+
+  /* Pura. Misma regla que _sonParecidos en Codigo.gs (la prueba compara las dos). */
+  _sonParecidos(a, b) {
+    const horas = Math.abs(a.t - b.t) / 3600000;
+    if (!(horas <= 12)) return false;
+    const mismoTipo = a.tipos.some(x => b.tipos.indexOf(x) !== -1);
+    const mismaDir = a.dir.length >= 5 && a.dir === b.dir;
+    const mismoBarrio = a.barrio.length >= 3 && a.barrio === b.barrio;
+    const metros = Math.sqrt(Math.pow((a.lat - b.lat) * 111320, 2) + Math.pow((a.lng - b.lng) * 111320 * Math.cos(a.lat * Math.PI / 180), 2));
+    if (mismoTipo) return mismaDir || (horas <= 6 && metros <= 300) || (horas <= 3 && mismoBarrio);
+    return horas <= 1 && (mismaDir || metros <= 150);
+  },
+
+  async _buscarParecidos(r) {
+    const vistos = r.noEsRepetidoDe || [];
+    const mio = this._datosParecido(r);
+    const lista = [];
+    try {
+      (await DB.listarReportes()).filter(x => x.id !== r.id && this._sonParecidos(mio, this._datosParecido(x))).forEach(x => lista.push({
+        clave: x.consecutivo || x.id, consecutivo: x.consecutivo || '', borrador: x.estado === 'borrador', fecha: this._isoADatetimeLocal(x.fechaLlamada),
+        tipos: x.clasificacion || [], lugar: [x.direccion, x.barrio].filter(Boolean).join(', '), operador: 'usted, en este teléfono' }));
+    } catch (e) {}
+    if (navigator.onLine) {
+      const corte = new AbortController();
+      const reloj = setTimeout(() => corte.abort(), 7000);
+      try {
+        const resp = await fetch(URL_BACKEND, {
+          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: corte.signal,
+          body: JSON.stringify({ accion: 'buscarReporteParecido', token: this.config.token || '', id: r.id, fechaLlamada: r.fechaLlamada, clasificacion: r.clasificacion,
+            direccion: r.direccion, barrio: r.barrio, gps: r.gps ? { lat: r.gps.lat, lng: r.gps.lng } : null })
+        });
+        const d = await resp.json();
+        if (d && d.ok && Array.isArray(d.parecidos)) d.parecidos.forEach(x => {
+          if (!lista.some(y => y.consecutivo && y.consecutivo === x.consecutivo)) lista.push({ clave: x.consecutivo, consecutivo: x.consecutivo, fecha: x.fecha, tipos: x.tipos || [], lugar: x.lugar, operador: x.operador });
+        });
+      } catch (e) { /* sin señal o servidor lento: no se detiene el reporte; el servidor avisa al recibirlo */ }
+      clearTimeout(reloj);
+    }
+    return lista.filter(x => vistos.indexOf(x.clave) === -1).slice(0, 3);
+  },
+
+  /* true = seguir. Solo pregunta en reportes nuevos; nunca bloquea si algo falla. */
+  async _confirmarNoRepetido(r) {
+    if (r.consecutivo || this._esEdicionReporteExistente || this._modoEdicionAdmin) return true;
+    let lista = [];
+    try { lista = await this._buscarParecidos(r); } catch (e) { return true; }
+    if (!lista.length) return true;
+    const esOtro = await this._confirmarAsync('<b>Este incidente parece que ya se reportó:</b>'
+      + lista.map(x => '<div class="parecido"><b>' + this._esc(x.consecutivo || (x.borrador ? 'Borrador sin enviar' : 'Pendiente de enviar')) + '</b><br>'
+        + this._esc(x.tipos.join(', ') || 'Sin tipo') + '<br>' + this._esc(String(x.fecha || '').replace('T', ' ')) + (x.lugar ? ' · ' + this._esc(x.lugar) : '')
+        + '<br>Lo hizo: ' + this._esc(x.operador || 'sin dato') + '</div>').join('')
+      + 'Un incidente lleva un solo reporte, aunque hayan ido varias unidades.', 'Es otro, seguir', 'Es el mismo');
+    if (esOtro) r.noEsRepetidoDe = (r.noEsRepetidoDe || []).concat(lista.map(x => x.clave));
+    return esOtro;
+  },
+
+  async _dejarPorRepetido(r) {
+    r.estado = 'borrador';
+    await DB.guardarReporte(r);
+    this.irA('pantallaHome');
+    this.toast('No se envió. Quedó como borrador: bórrelo si ya no lo necesita.', 'exito');
   },
 
   // ==================== GUARDAR Y ENVIAR ====================
@@ -3897,6 +4338,7 @@ const app = {
     this._enviandoReporte = true;
     if (btn) { btn.disabled = true; btn.style.opacity='0.65'; btn.innerHTML='<span class="ld-sirena"></span> Enviando...'; }
     try {
+      if (!(await this._confirmarNoRepetido(r))) { await this._dejarPorRepetido(r); return; }
       await this._enviarReporteInterno(r);
     } finally {
       this._enviandoReporte = false;
@@ -3972,6 +4414,7 @@ const app = {
           return false;
         }
         if (data.consecutivo) consecutivoServidor = data.consecutivo;
+        if (data.parecidoA) this.toast('⚠️ El reporte llegó, pero se parece al ' + data.parecidoA + '. Si es el mismo incidente, avísele al administrador.', 'error');
         // v5.96: si Drive rechazó alguna foto (muy pesada, permisos de carpeta),
         // antes fallaba EN SILENCIO y el reporte quedaba sin esa foto para
         // siempre. Ahora se avisa a la unidad en el momento del envío.
@@ -7644,6 +8087,7 @@ ${anexo}`;
       if (TIPOS_FUEGO_VEGETAL.includes(c.value)) c.checked = (c.value === tipo);
     });
     this._actualizarSeccionVegetal();
+    this._pintarTiposElegidos();
     try { this.actualizarProgreso(); } catch (e) {}
     this.toast('Clasificación: ' + tipo, 'exito');
   },
@@ -7722,6 +8166,7 @@ ${anexo}`;
     if (inp) inp.value = ha > 0 ? String(ha).replace('.', ',') : '';
     this._vegUnidadSel = ha > 0 ? 'ha' : '';
     this._actualizarSeccionVegetal();
+    this._pintarTiposElegidos(true);
   },
 
   /* Avisos al guardar (no bloquean). Puro: lo prueba el guardián. */

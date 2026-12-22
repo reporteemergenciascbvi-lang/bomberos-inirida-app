@@ -1,4 +1,5 @@
-/* Service Worker v6.82 - CBVI Reportes
+/* Service Worker v6.83 - CBVI Reportes
+   v6.83: tipos por grupos, lugar en el mapa, cruce de nombres con la base y aviso de reporte repetido.
    v6.82: mapeo correcto al RUE (textos oficiales de QUEMA PROHIBIDA y OTRAS QUEMAS PROHIBIDAS).
    v6.81: reporte de incidente por pasos, con aviso de inconsistencias.
    v6.80: panel de administración en pestañas; unidades de área solo ha, m² y km².
@@ -19,7 +20,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-82';
+const CACHE = 'bomberos-inirida-v6-83';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
