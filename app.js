@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.85';
+const APP_VERSION = '6.86';
 const APP_VERSION_NOTAS = [
+  'v6.86: Víctimas: el total ya no se escribe, se cuenta solo con las personas que agregue. Recursos: un solo botón; si elige Personal solo pide los nombres de quienes llegaron por su cuenta. Posibles repetidos: estar cerca ya no basta, pesan más la hora, el relato y la persona afectada, y al comparar se ven las fotos de los dos.',
   'v6.85: Al enviar, una ventana dice si el reporte sigue subiendo, si ya se recibió o si quedó guardado sin señal, para no hacerlo dos veces. Daños va en tarjetas: se abre solo lo que aplica. El personal que llegó por su cuenta ya no se pide como vehículo. Los posibles repetidos se comparan por parejas y se ve en qué coinciden.',
   'v6.84: Posibles reportes repetidos marcados en la lista del administrador, también los que ya estaban guardados. Un botón muestra solo esos, juntos para compararlos, y otro quita la marca cuando no son el mismo incidente.',
   'v6.83: Reporte más fácil de llenar. Los tipos de incidente van por grupos y cada uno dice cuándo marcarlo. El lugar se puede marcar moviendo un mapa. Si un nombre no está en la base, la app ofrece los parecidos. Víctimas: los números y la lista se cuadran solos y solo se pide lo que aplica. Si el incidente parece ya reportado, la app avisa antes de enviarlo.',
@@ -342,10 +343,10 @@ const PASOS_FORM = [
   { id: 'aviso', titulo: '¿Quién avisó?', ayuda: 'Si el aviso fue anónimo, siga al siguiente paso.' },
   { id: 'relato', titulo: '¿Qué reportaron y qué encontraron?', ayuda: 'Puede dictarlo con el micrófono del teclado.' },
   { id: 'fotos', titulo: 'Fotos del incidente', ayuda: 'Hasta 6. Si no tiene, siga.' },
-  { id: 'equipo', titulo: '¿Quiénes atendieron?', ayuda: 'Agregue cada vehículo con su personal. Si alguien llegó por su cuenta, use el segundo botón. Marque con ⭐ a quien dirigió.' },
+  { id: 'equipo', titulo: '¿Quiénes atendieron?', ayuda: 'Elija el vehículo y anote quiénes iban. Si alguien llegó por su cuenta, elija Personal. Marque con ⭐ a quien dirigió.' },
   { id: 'acciones', titulo: '¿Qué hizo el cuerpo de bomberos?', ayuda: 'Cuéntelo en orden, paso a paso.' },
   { id: 'aplica', titulo: '¿Qué más hubo?', ayuda: 'Responda Sí o No. Solo verá lo que aplica.' },
-  { id: 'victimas', si: 'victimas', titulo: 'Víctimas', ayuda: 'Ponga los números y agregue a cada persona.' },
+  { id: 'victimas', si: 'victimas', titulo: 'Víctimas', ayuda: 'Agregue a cada persona. El total se cuenta solo.' },
   { id: 'danos', si: 'danos', titulo: 'Daños y afectados', ayuda: 'Toque solo lo que se dañó. Lo que no toque queda en cero.' },
   { id: 'afectado', si: 'afectado', titulo: 'Propietario o responsable', ayuda: 'La persona a cargo del lugar. Pídale que firme.' },
   { id: 'causa', si: 'causa', titulo: '¿Por qué ocurrió?', ayuda: 'Marque la causa y anote lo que la apoya.' },
@@ -1699,6 +1700,11 @@ const app = {
         history.pushState({ pantalla: this.pantallaActual }, '');
         return;
       }
+      if (this._visorFoto) {
+        this._cerrarFotoRep();
+        history.pushState({ pantalla: this.pantallaActual }, '');
+        return;
+      }
       if (this._mapaPin) {
         this._cerrarMapaPin();
         history.pushState({ pantalla: this.pantallaActual }, '');
@@ -2272,7 +2278,9 @@ const app = {
     this.limpiarFirma('firmaAfectado');
     this.limpiarFirma('firmaComandante');
     document.getElementById('tablaRecursos').innerHTML = '';
+    this._sinFicha = {};
     document.getElementById('tablaVictimas').innerHTML = '';
+    this._pintarVictimas();
     document.getElementById('tablaOrgs').innerHTML = '';
     this.recalcularPersonal();
     document.getElementById('autoCompletarInfo').classList.remove('visible');
@@ -3033,7 +3041,7 @@ const app = {
     const div = document.createElement('div');
     div.className = 'fila';
     div.innerHTML = `
-      <button class="quitar-fila" onclick="this.parentElement.remove()"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      <button class="quitar-fila" onclick="this.parentElement.remove(); app.recalcularPersonal()"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       <div class="campo">
         <label>Recurso</label>
         <select data-campo="recurso" onchange="app.cambioTipoRecurso(this)">
@@ -3045,14 +3053,14 @@ const app = {
         <input type="text" data-campo="recurso_otro" placeholder="¿Cuál? Ej.: lancha, moto" style="display:none; margin-top: 6px;">
         <small class="rec-nota" hidden>Llegaron por sus propios medios, no en un vehículo de la estación.</small>
       </div>
-      <div class="campo">
+      <div class="campo" data-caja-resp hidden>
         <label data-rotulo>Responsable / Maquinista</label>
         <div class="nombre-con-ci">
           <input type="text" data-campo="responsable" list="rosterBomberos" placeholder="Escriba y elija el nombre" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
           <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
         </div>
       </div>
-      <div class="campo personal-bloque">
+      <div class="campo personal-bloque" hidden>
         <label data-rotulo>Otros bomberos en este vehículo (tripulantes)</label>
         <div class="personal-lista" data-personal></div>
         <button type="button" class="agregar-personal" onclick="app.agregarBombero(this)">+ Agregar bombero</button>
@@ -3075,7 +3083,6 @@ const app = {
         div.querySelector('[data-campo="recurso_otro"]').value = datos.recurso;
         div.querySelector('[data-campo="recurso_otro"]').style.display = 'block';
       }
-      this.cambioTipoRecurso(sel);
       // v6.46 (PLAN-20260915-01): cantidad y código ya no se piden. Los de reportes VIEJOS se conservan
       // en el dataset de la fila para no perderlos al re-guardar (leerRecursos los lee de ahí).
       div.dataset.cantidad = datos.cantidad != null ? String(datos.cantidad) : '';
@@ -3085,6 +3092,9 @@ const app = {
       if (datos.personal && Array.isArray(datos.personal)) {
         datos.personal.forEach(nombre => this.agregarBomberoConNombre(div, nombre));
       }
+      this.cambioTipoRecurso(sel);   // al final: en "Personal" pasa todos los nombres a una sola lista
+      // En "Personal" la cantidad es el número de nombres. Si la guardada ya cuadraba, se vuelve a contar al editar.
+      if (sel.value === 'Personal' && +div.dataset.cantidad === [...div.querySelectorAll('[data-personal] input')].filter(i => i.value.trim()).length) div.dataset.cantidad = '';
     }
   },
 
@@ -3093,12 +3103,38 @@ const app = {
     const otroInput = fila.querySelector('[data-campo="recurso_otro"]');
     const esOtro = select.value === 'Otro';
     otroInput.style.display = esOtro ? 'block' : 'none';
-    // Quien llegó por su cuenta no viene en un vehículo: ni maquinista ni tripulantes.
-    const rotulos = select.value === 'Personal'
-      ? ['Bombero', 'Otros bomberos que llegaron por su cuenta']
+    // "Personal" = llegaron por su cuenta: no hay a cargo ni tripulantes, solo una lista de nombres.
+    const esPersonal = select.value === 'Personal';
+    const resp = fila.querySelector('[data-campo="responsable"]'), lista = fila.querySelector('[data-personal]');
+    const estrella = x => x.parentElement.querySelector('.btn-ci');
+    if (esPersonal) {
+      if (resp.value.trim()) {
+        this.agregarBomberoConNombre(fila, resp.value);
+        const item = lista.lastElementChild;
+        lista.prepend(item);
+        if (estrella(resp).classList.contains('activo')) { estrella(resp).classList.remove('activo'); item.querySelector('.btn-ci').classList.add('activo'); }
+        resp.value = ''; this._revisarNombre(resp);
+      }
+      if (!lista.children.length) this.agregarBomberoConNombre(fila, '');
+    } else {
+      // Se arrepintió de "Personal": el primero vuelve a su casilla y no quedan filas vacías.
+      [...lista.children].filter(i => !i.querySelector('input').value.trim()).forEach(i => i.remove());
+      const item = lista.firstElementChild;
+      if (item && !resp.value.trim()) {
+        resp.value = item.querySelector('input').value;
+        estrella(resp).classList.toggle('activo', item.querySelector('.btn-ci').classList.contains('activo'));
+        item.remove(); this._revisarNombre(resp);
+      }
+    }
+    const rotulos = esPersonal ? ['', 'Bomberos que llegaron por su cuenta']
       : esOtro ? ['Bombero a cargo', 'Otros bomberos con este recurso'] : ['Responsable / Maquinista', 'Otros bomberos en este vehículo (tripulantes)'];
     fila.querySelectorAll('[data-rotulo]').forEach((l, i) => { l.textContent = rotulos[i]; });
-    fila.querySelector('.rec-nota').hidden = select.value !== 'Personal';
+    fila.querySelector('.rec-nota').hidden = !esPersonal;
+    // Sin elegir el recurso no se piden nombres (salvo que un reporte viejo ya los traiga).
+    const espera = !select.value && !resp.value.trim() && !lista.children.length;
+    fila.querySelector('[data-caja-resp]').hidden = esPersonal || espera;
+    fila.querySelector('.personal-bloque').hidden = espera;
+    this.recalcularPersonal();
   },
 
   agregarBombero(btn) {
@@ -3407,9 +3443,7 @@ const app = {
     const cont = document.getElementById('tablaVictimas');
     const div = document.createElement('div');
     div.className = 'fila';
-    const cuenta = t => cont.querySelectorAll('.fila[data-estado="' + t + '"]').length;
-    const tipo = datos ? String(datos.tipo || '')
-      : (Object.keys(CONTADOR_VICTIMA).find(t => +document.getElementById(CONTADOR_VICTIMA[t]).value > cuenta(t)) || '');
+    const tipo = datos ? String(datos.tipo || '') : (Object.keys(CONTADOR_VICTIMA).find(t => this._sinFicha[t] > 0) || '');
     const opciones = TIPOS_VICTIMA.some(x => x[0] === tipo) || !tipo ? TIPOS_VICTIMA : TIPOS_VICTIMA.concat([[tipo, tipo]]);
     div.innerHTML = `
       <button class="quitar-fila" onclick="app._quitarVictima(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
@@ -3434,19 +3468,43 @@ const app = {
         if (datos[inp.dataset.campo] !== undefined) inp.value = datos[inp.dataset.campo];
       });
     } else div.querySelector('[data-campo="tipo"]').value = tipo;
-    div.dataset.estado = tipo;
-    this._camposVictima(div);
+    this._estadoVictima(div, tipo);
   },
 
-  /* El número de arriba sigue a la lista: sube al agregar y baja al quitar. Si la unidad escribió un
-     número mayor (hay heridos sin anotar uno por uno), se respeta. `antes` = cuántos había en la lista. */
-  _ajustarContadorVictima(tipo, antes) {
-    const el = document.getElementById(CONTADOR_VICTIMA[tipo]);
-    if (!el) return;
-    const hay = document.querySelectorAll('#tablaVictimas .fila[data-estado="' + tipo + '"]').length;
-    const n = +el.value || 0;
-    if (n < hay || n === antes) el.value = hay;
+  /* Heridos, fallecidos y desaparecidos NO se escriben: son las personas de la lista. _sinFicha guarda lo que un
+     reporte de antes traía de más en el número (4 heridos y 2 en la lista): no se pierde, se avisa y se va
+     gastando al agregar a cada persona. */
+  _sinFicha: {},
+  _estadoVictima(fila, tipo) {
+    if (fila.dataset.tomado) { this._sinFicha[fila.dataset.tomado]++; delete fila.dataset.tomado; }
+    if (this._sinFicha[tipo] > 0) { this._sinFicha[tipo]--; fila.dataset.tomado = tipo; }
+    fila.dataset.estado = tipo;
+    this._camposVictima(fila);
+    this._pintarVictimas();
   },
+  _pintarVictimas() {
+    const n = t => document.querySelectorAll('#tablaVictimas .fila[data-estado="' + t + '"]').length;
+    const dice = (c, uno, varios) => c ? c + ' ' + (c === 1 ? uno : varios) : '';
+    const nombres = { Lesionado: ['herido', 'heridos'], Fallecido: ['fallecido', 'fallecidos'], Desaparecido: ['desaparecido', 'desaparecidos'] };
+    const total = [], sueltos = [];
+    Object.keys(CONTADOR_VICTIMA).forEach(t => {
+      const de = this._sinFicha[t] || 0, c = n(t) + de;
+      document.getElementById(CONTADOR_VICTIMA[t]).value = c;
+      total.push(dice(c, ...nombres[t])); sueltos.push(dice(de, ...nombres[t]));
+    });
+    total.push(dice(n('Ileso'), 'rescatado ileso', 'rescatados ilesos'));
+    const falta = sueltos.filter(Boolean).join(', ');
+    const caja = document.getElementById('totalVictimas');
+    if (caja) caja.innerHTML = '<b>Total: ' + (total.filter(Boolean).join(', ') || 'nadie todavía') + '</b>'
+      + (falta ? '<p>De ese total faltan los datos de ' + falta + ': solo venía el número. Agregue a cada persona o cuente solo las de la lista.</p><button type="button" onclick="app._quitarSinFicha()">Contar solo las personas de la lista</button>' : '');
+  },
+  _quitarSinFicha() {
+    this._sinFicha = {};
+    document.querySelectorAll('#tablaVictimas .fila').forEach(f => { delete f.dataset.tomado; });
+    this._pintarVictimas();
+    this._programarAutoguardado();
+  },
+
 
   _camposVictima(fila) {
     const ver = CAMPOS_VICTIMA[fila.dataset.estado] || [];
@@ -3457,20 +3515,14 @@ const app = {
   },
 
   _cambioTipoVictima(sel) {
-    const fila = sel.closest('.fila'), viejo = fila.dataset.estado;
-    const cuenta = t => document.querySelectorAll('#tablaVictimas .fila[data-estado="' + t + '"]').length;
-    const antesViejo = cuenta(viejo), antesNuevo = cuenta(sel.value);
-    fila.dataset.estado = sel.value;
-    this._ajustarContadorVictima(viejo, antesViejo);
-    this._ajustarContadorVictima(sel.value, antesNuevo);
-    this._camposVictima(fila);
+    this._estadoVictima(sel.closest('.fila'), sel.value);
   },
 
   _quitarVictima(btn) {
-    const fila = btn.closest('.fila'), tipo = fila.dataset.estado;
-    const antes = document.querySelectorAll('#tablaVictimas .fila[data-estado="' + tipo + '"]').length;
+    const fila = btn.closest('.fila');
+    this._estadoVictima(fila, '');
     fila.remove();
-    this._ajustarContadorVictima(tipo, antes);
+    this._pintarVictimas();
   },
 
   agregarOrg(datos) {
@@ -3478,7 +3530,7 @@ const app = {
     const div = document.createElement('div');
     div.className = 'fila';
     div.innerHTML = `
-      <button class="quitar-fila" onclick="this.parentElement.remove()"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      <button class="quitar-fila" onclick="this.parentElement.remove(); app.recalcularPersonal()"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       <div class="campo"><label>Entidad / Persona</label><input type="text" data-campo="entidad" placeholder="Ej. Policía Nacional, Defensa Civil"></div>
       <div class="campo"><label>Rol / Función</label><input type="text" data-campo="rol" placeholder="Ej. Acordonamiento, traslado de heridos"></div>
       <div class="campo"><label>Contacto</label><input type="text" data-campo="contacto" placeholder="Nombre y teléfono"></div>
@@ -3551,7 +3603,7 @@ const app = {
     r.comandanteIncidente = this._nombreComandanteMarcado();
     r.observacionesMando = (document.getElementById('f_observaciones_mando') || {}).value || '';
     r.totalPersonal = this.resumenPersonalDeForm().total;
-    r.victimas = this.leerTabla('tablaVictimas');
+    r.victimas = this.leerTabla('tablaVictimas').filter(f => Object.values(f).some(v => String(v || '').trim()));   // una tarjeta sin llenar no es una víctima
     r.organizaciones = this.leerTabla('tablaOrgs');
 
     r.muertos = +document.getElementById('f_muertos').value || 0;
@@ -3609,7 +3661,9 @@ const app = {
       }
       const personal = Array.from(fila.querySelectorAll('[data-personal] input'))
         .map(i => i.value.trim()).filter(v => v);
-      const responsable = fila.querySelector('[data-campo="responsable"]').value;
+      let responsable = fila.querySelector('[data-campo="responsable"]').value;
+      // La hoja sigue igual: el primero de la lista va en "Responsable" y los demás en el personal del recurso.
+      if (recurso === 'Personal' && !responsable.trim() && personal.length) responsable = personal.shift();
       return {
         recurso,
         // cantidad derivada: vehículo/otro = 1; Personal = nombres (responsable + tripulantes). Un reporte viejo
@@ -3619,7 +3673,7 @@ const app = {
         responsable,
         personal
       };
-    });
+    }).filter(x => x.recurso || x.responsable.trim() || x.personal.length);   // una tarjeta sin llenar no se guarda
   },
 
   leerTabla(idTabla) {
@@ -3707,15 +3761,17 @@ const app = {
       this.recalcularPersonal();
     }
 
+    this._sinFicha = {};
     document.getElementById('tablaVictimas').innerHTML = '';
     (r.victimas || []).forEach(v => this.agregarVictima(v));
+    [['Fallecido', r.muertos], ['Lesionado', r.heridos], ['Desaparecido', r.desaparecidos]].forEach(x => {
+      this._sinFicha[x[0]] = Math.max(0, (+x[1] || 0) - (r.victimas || []).filter(v => v.tipo === x[0]).length);
+    });
+    this._pintarVictimas();
 
     document.getElementById('tablaOrgs').innerHTML = '';
     (r.organizaciones || []).forEach(o => this.agregarOrg(o));
 
-    document.getElementById('f_muertos').value = r.muertos || 0;
-    document.getElementById('f_heridos').value = r.heridos || 0;
-    document.getElementById('f_desaparecidos').value = r.desaparecidos || 0;
     document.getElementById('f_personas_afectadas').value = r.personasAfectadas || 0;
     document.getElementById('f_familias_afectadas').value = r.familiasAfectadas || 0;
     document.getElementById('f_viv_destruidas').value = r.viviendasDestruidas || 0;
@@ -3901,6 +3957,9 @@ const app = {
     const conArea = [...f.querySelectorAll('[data-grupo="clasificacion"]:checked')].some(c => TIPOS_CON_AREA.includes(c.value));
     ha.closest('details').classList.toggle('paso-no', !conArea && !(+ha.value > 0));
     if (paso.id === 'danos') this._danosPintar(true);
+    // La primera tarjeta ya sale abierta: no hay que adivinar que se toca un botón.
+    if (paso.id === 'equipo' && !document.getElementById('tablaRecursos').children.length) this.agregarRecurso();
+    if (paso.id === 'victimas' && !document.getElementById('tablaVictimas').children.length && !Object.values(this._sinFicha).some(n => n > 0)) this.agregarVictima();
     document.getElementById('toast').classList.remove('visible');   // el aviso era del paso anterior
     f.classList.remove('ver-ayuda');
     f.classList.toggle('paso-final', paso.id === 'revisar');
@@ -3945,6 +4004,8 @@ const app = {
     if (id === 'donde' && !r.barrio.trim()) f.push(['f_barrio', 'el barrio, vereda o comunidad']);
     if (id === 'relato' && !r.narrativa.trim()) f.push(['f_narrativa', 'la narrativa inicial']);
     if (id === 'firma' && !r.comandanteNombre.trim()) f.push(['f_comandante_nombre', 'el nombre del comandante']);
+    if (id === 'victimas' && !this._pasoTieneDatos('victimas', r)) f.push(['tablaVictimas', 'anotar a la persona y marcar cómo está. Si no hubo víctimas, vuelva atrás y marque No']);
+    else if (id === 'victimas' && r.victimas.some(v => !String(v.tipo || '').trim())) f.push(['tablaVictimas', 'marcar cómo está la persona']);
     if (id === 'aplica') PREGUNTAS_FORM.filter(p => !this._pasosResp[p.k]).forEach(p => f.push(['preg_' + p.k, 'responder: ' + p.q]));
     return f;
   },
@@ -4011,7 +4072,7 @@ const app = {
 
   _pasoVaciar(k) {
     const pon = (ids, v) => ids.forEach(id => { document.getElementById(id).value = v; });
-    if (k === 'victimas') { pon(['f_muertos', 'f_heridos', 'f_desaparecidos'], 0); document.getElementById('tablaVictimas').innerHTML = ''; }
+    if (k === 'victimas') { this._sinFicha = {}; document.getElementById('tablaVictimas').innerHTML = ''; this._pintarVictimas(); }
     if (k === 'danos') { pon(['f_personas_afectadas', 'f_familias_afectadas', 'f_viv_destruidas', 'f_viv_averiadas', 'f_vias', 'f_puentes', 'f_perdida'], 0); pon(['f_areas_afectadas'], ''); }
     if (k === 'afectado') { pon(['f_afectado_nombre', 'f_afectado_cc', 'f_afectado_cel'], ''); this.limpiarFirma('firmaAfectado'); }
     if (k === 'causa') { document.querySelectorAll('[data-grupo="causas"]').forEach(c => { c.checked = false; }); pon(['f_causa_prob', 'f_evidencias', 'f_causa_confirm', 'f_origen'], ''); }
@@ -4095,6 +4156,9 @@ const app = {
       if (!Object.keys(donde).length) choque('equipo', 'Hay recursos, pero ninguna persona anotada.');
       else if (vacio(r.comandanteIncidente)) dato('equipo', 'Nadie está marcado con ⭐ como comandante de incidente.');
     }
+    const nombresRec = recursos.map(x => String(x.recurso || '').trim()).filter(n => n && n !== 'Otro');
+    [...new Set(nombresRec.filter((n, i) => nombresRec.indexOf(n) !== i))].forEach(n => choque('equipo', n + ' está agregado dos veces. Deje una sola tarjeta con todos los nombres.'));
+    recursos.filter(x => !vacio(x.recurso) && vacio(x.responsable) && !(x.personal || []).length && recursos.length > 1).forEach(x => dato('equipo', x.recurso + ' no tiene a nadie anotado.'));
     if ((desconocidos || []).length) choque('equipo', 'No están en la base de bomberos: ' + desconocidos.join(', ') + '. Un nombre mal escrito duplica datos en Operatividad.');
     if (vacio(r.acciones)) choque('acciones', 'No contó qué se hizo para atender el incidente.');
 
@@ -4124,13 +4188,15 @@ const app = {
     const v = r.victimas || [];
     const blanca = f => Object.keys(f).every(k => k === 'tipo' || vacio(f[k]));
     if (resp.victimas === 'si' && !datos('victimas')) choque('victimas', 'Respondió que sí hubo víctimas, pero no anotó ninguna.');
-    if (v.some(blanca)) choque('victimas', 'Hay una víctima en blanco: complétela o quítela.');
+    if (v.some(blanca)) choque('victimas', 'Hay una persona en blanco: anote algún dato o quítela. Si no se sabe quién es, escriba Sin identificar.');
     [['Lesionado', r.heridos, 'heridos'], ['Fallecido', r.muertos, 'fallecidos'], ['Desaparecido', r.desaparecidos, 'desaparecidos']].forEach(x => {
-      const n = v.filter(f => f.tipo === x[0] && !blanca(f)).length;
-      if (n > x[1] || (v.length && n < x[1])) choque('victimas', 'Puso ' + x[1] + ' ' + x[2] + ', pero en la lista hay ' + n + '.');
+      const n = v.filter(f => f.tipo === x[0]).length;
+      if (n > x[1] || (v.length && n < x[1])) choque('victimas', 'El total dice ' + x[1] + ' ' + x[2] + ', pero en la lista hay ' + n + '. Agregue a los que faltan o cuente solo los de la lista.');
     });
+    const nomV = v.map(f => this._normNombre(f.nombre)).filter(n => n && !/IDENTIFICA|^N\.?N\.?$/i.test(n));
+    [...new Set(nomV.filter((n, i) => nomV.indexOf(n) !== i))].forEach(n => choque('victimas', n + ' está dos veces en la lista. Si es la misma persona, quite una.'));
     if (v.some(f => !blanca(f) && vacio(f.tipo))) choque('victimas', 'Falta marcar cómo está una de las personas.');
-    if (!v.length && (r.heridos || r.muertos || r.desaparecidos)) dato('victimas', 'Hay personas en los números, pero nadie en la lista.');
+    if (!v.length && (r.heridos || r.muertos || r.desaparecidos)) dato('victimas', 'Hay un número de víctimas, pero no se agregó a ninguna persona.');
     v.filter(f => !blanca(f)).forEach(f => {
       const falta = [['nombre', 'el nombre'], ['edad', 'la edad']].concat(f.tipo === 'Lesionado' ? [['lesiones', 'las lesiones'], ['atencion', 'la atención brindada']] : []).filter(x => vacio(f[x[0]])).map(x => x[1]);
       if (falta.length) dato('victimas', (vacio(f.nombre) ? 'A una víctima' : 'A ' + f.nombre) + ' le falta: ' + falta.join(', ') + '.');
@@ -4172,7 +4238,7 @@ const app = {
       equipo: junta([n(r.recursos.length, 'recurso', 'recursos'), n(r.totalPersonal, 'persona', 'personas')]),
       acciones: corto(r.acciones),
       aplica: PREGUNTAS_FORM.filter(p => this._pasosResp[p.k] === 'si').length + ' de ' + PREGUNTAS_FORM.length + ' con Sí',
-      victimas: junta([n(r.heridos, 'herido', 'heridos'), n(r.muertos, 'fallecido', 'fallecidos'), n(r.desaparecidos, 'desaparecido', 'desaparecidos'), n(r.victimas.length, 'en la lista', 'en la lista')]),
+      victimas: junta([n(r.heridos, 'herido', 'heridos'), n(r.muertos, 'fallecido', 'fallecidos'), n(r.desaparecidos, 'desaparecido', 'desaparecidos'), n(r.victimas.filter(v => v.tipo === 'Ileso').length, 'rescatado ileso', 'rescatados ilesos')]),
       danos: junta([n(r.personasAfectadas, 'persona', 'personas'), n(r.viviendasDestruidas + r.viviendasAveriadas, 'vivienda', 'viviendas'), corto(r.areasAfectadas)]),
       afectado: r.afectadoNombre, causa: corto(r.causas.join(', ') || r.causaProbable),
       orgs: corto(r.organizaciones.map(o => o.entidad).filter(Boolean).join(', ')),
@@ -4210,19 +4276,33 @@ const app = {
     const g = r.gps || {};
     const t = String(this._isoADatetimeLocal(r.fechaLlamada) || '').slice(0, 16);
     return { t: t ? Date.parse(t + ':00Z') : NaN, tipos: (r.clasificacion || []).filter(x => x !== 'Otra'), dir: limpio(r.direccion), barrio: limpio(r.barrio),
-      lat: g.lat == null ? NaN : Number(g.lat), lng: g.lng == null ? NaN : Number(g.lng) };
+      lat: g.lat == null ? NaN : Number(g.lat), lng: g.lng == null ? NaN : Number(g.lng),
+      rel: [...new Set(this._normFuerte(r.narrativa).split(/[^A-Z0-9]+/).filter(p => p.length > 3))],
+      afe: this._normFuerte(r.afectadoNombre).split(/[^A-Z0-9]+/).filter(p => p.length > 2 && ['SIN', 'IDENTIFICAR', 'IDENTIFICADO', 'NINGUNO', 'NINGUNA', 'APLICA', 'DESCONOCIDO', 'DESCONOCIDA', 'COMUNIDAD', 'GENERAL', 'ANONIMO', 'REGISTRA', 'LOS', 'DEL'].indexOf(p) === -1) };
   },
 
-  /* Pura. Misma regla que _sonParecidos en Codigo.gs (la prueba compara las dos). */
+  /* Pura. Devuelve por qué parecen el mismo incidente, o '' si no. Estar cerca NO basta: en un mismo sitio hay
+     emergencias distintas. Misma regla que _sonParecidos en Codigo.gs (la prueba compara las dos). */
   _sonParecidos(a, b) {
     const horas = Math.abs(a.t - b.t) / 3600000;
-    if (!(horas <= 12)) return false;
+    if (!(horas <= 12)) return '';
+    const comun = (x, y) => { const n = x.filter(p => y.indexOf(p) !== -1).length; return n ? n / (x.length + y.length - n) : 0; };
+    const relato = Math.min(a.rel.length, b.rel.length) >= 5 ? comun(a.rel, b.rel) : 0;
+    if (relato >= 0.9) return 'el relato es el mismo';
     const mismoTipo = a.tipos.some(x => b.tipos.indexOf(x) !== -1);
+    const persona = comun(a.afe, b.afe);
+    if (persona >= 0.6 && Math.min(a.afe.length, b.afe.length) >= 2 && (mismoTipo || horas <= 2)) return 'es la misma persona afectada, el mismo día';
+    if (a.afe.length && b.afe.length && !persona) return '';
     const mismaDir = a.dir.length >= 5 && a.dir === b.dir;
-    const mismoBarrio = a.barrio.length >= 3 && a.barrio === b.barrio;
+    if (relato >= 0.6 && (mismaDir || horas <= 3)) return 'el relato es muy parecido';
     const metros = Math.sqrt(Math.pow((a.lat - b.lat) * 111320, 2) + Math.pow((a.lng - b.lng) * 111320 * Math.cos(a.lat * Math.PI / 180), 2));
-    if (mismoTipo) return mismaDir || (horas <= 6 && metros <= 300) || (horas <= 3 && mismoBarrio);
-    return horas <= 1 && (mismaDir || metros <= 150);
+    if (mismoTipo) {
+      if (mismaDir && horas <= 2) return 'son del mismo tipo y en la misma dirección, con menos de 2 horas entre las llamadas';
+      if (metros <= 150 && horas <= 1) return 'son del mismo tipo y en el mismo punto, con menos de 1 hora entre las llamadas';
+      if (a.barrio.length >= 3 && a.barrio === b.barrio && horas <= 0.5) return 'son del mismo tipo y del mismo barrio, casi a la misma hora';
+      return '';
+    }
+    return horas <= 0.5 && (mismaDir || metros <= 150) ? 'fueron en el mismo lugar, casi a la misma hora' : '';
   },
 
   async _buscarParecidos(r) {
@@ -4230,9 +4310,9 @@ const app = {
     const mio = this._datosParecido(r);
     const lista = [];
     try {
-      (await DB.listarReportes()).filter(x => x.id !== r.id && this._sonParecidos(mio, this._datosParecido(x))).forEach(x => lista.push({
+      (await DB.listarReportes()).filter(x => x.id !== r.id).forEach(x => { const motivo = this._sonParecidos(mio, this._datosParecido(x)); if (motivo) lista.push({ motivo,
         clave: x.consecutivo || x.id, consecutivo: x.consecutivo || '', borrador: x.estado === 'borrador', fecha: this._isoADatetimeLocal(x.fechaLlamada),
-        tipos: x.clasificacion || [], lugar: [x.direccion, x.barrio].filter(Boolean).join(', '), operador: 'usted, en este teléfono' }));
+        tipos: x.clasificacion || [], lugar: [x.direccion, x.barrio].filter(Boolean).join(', '), operador: 'usted, en este teléfono' }); });
     } catch (e) {}
     if (navigator.onLine) {
       const corte = new AbortController();
@@ -4241,11 +4321,11 @@ const app = {
         const resp = await fetch(URL_BACKEND, {
           method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: corte.signal,
           body: JSON.stringify({ accion: 'buscarReporteParecido', token: this.config.token || '', id: r.id, fechaLlamada: r.fechaLlamada, clasificacion: r.clasificacion,
-            direccion: r.direccion, barrio: r.barrio, gps: r.gps ? { lat: r.gps.lat, lng: r.gps.lng } : null })
+            direccion: r.direccion, barrio: r.barrio, narrativa: r.narrativa, afectadoNombre: r.afectadoNombre, gps: r.gps ? { lat: r.gps.lat, lng: r.gps.lng } : null })
         });
         const d = await resp.json();
         if (d && d.ok && Array.isArray(d.parecidos)) d.parecidos.forEach(x => {
-          if (!lista.some(y => y.consecutivo && y.consecutivo === x.consecutivo)) lista.push({ clave: x.consecutivo, consecutivo: x.consecutivo, fecha: x.fecha, tipos: x.tipos || [], lugar: x.lugar, operador: x.operador });
+          if (!lista.some(y => y.consecutivo && y.consecutivo === x.consecutivo)) lista.push({ clave: x.consecutivo, consecutivo: x.consecutivo, fecha: x.fecha, tipos: x.tipos || [], lugar: x.lugar, operador: x.operador, motivo: x.motivo });
         });
       } catch (e) { /* sin señal o servidor lento: no se detiene el reporte; el servidor avisa al recibirlo */ }
       clearTimeout(reloj);
@@ -4262,7 +4342,7 @@ const app = {
     const esOtro = await this._confirmarAsync('<b>Este incidente parece que ya se reportó:</b>'
       + lista.map(x => '<div class="parecido"><b>' + this._esc(x.consecutivo || (x.borrador ? 'Borrador sin enviar' : 'Pendiente de enviar')) + '</b><br>'
         + this._esc(x.tipos.join(', ') || 'Sin tipo') + '<br>' + this._esc(String(x.fecha || '').replace('T', ' ')) + (x.lugar ? ' · ' + this._esc(x.lugar) : '')
-        + '<br>Lo hizo: ' + this._esc(x.operador || 'sin dato') + '</div>').join('')
+        + '<br>Lo hizo: ' + this._esc(x.operador || 'sin dato') + (x.motivo ? '<br>Se parecen porque ' + this._esc(x.motivo) + '.' : '') + '</div>').join('')
       + 'Un incidente lleva un solo reporte, aunque hayan ido varias unidades.', 'Es otro, seguir', 'Es el mismo');
     if (esOtro) r.noEsRepetidoDe = (r.noEsRepetidoDe || []).concat(lista.map(x => x.clave));
     return esOtro;
@@ -5375,6 +5455,7 @@ const app = {
         return;
       }
       this._reportesAdmin = data.reportes || [];
+      this._fotosRep = {};
       if (this._reportesAdmin.length === 0) {
         cont.innerHTML = '<div style="padding:20px;text-align:center;color:#666;">El servidor respondió correctamente, pero no hay reportes registrados aún.</div>';
         return;
@@ -5417,7 +5498,7 @@ const app = {
     const metros = Math.round(Math.sqrt(Math.pow((da.lat - db.lat) * 111320, 2) + Math.pow((da.lng - db.lng) * 111320 * Math.cos(da.lat * Math.PI / 180), 2)));
     const autor = x => String(x.operadorEmail || x.operador || '').trim().toLowerCase();
     const mismoAutor = !!autor(a) && autor(a) === autor(b);
-    const victimas = x => (+x.muertos || 0) + ' fallecidos, ' + (+x.heridos || 0) + ' heridos, ' + (+x.desaparecidos || 0) + ' desaparecidos';
+    const victimas = x => [[x.heridos, 'heridos'], [x.muertos, 'fallecidos'], [x.desaparecidos, 'desaparecidos']].filter(v => +v[0] > 0).map(v => v[1] + ': ' + +v[0]).join(', ') || 'Ninguna';
     const corto = s => { const t = String(s || '').trim(); return t.length > 160 ? t.slice(0, 160) + '…' : t; };
     const filas = [
       ['Hora de la llamada', hora(a.fechaLlamada), hora(b.fechaLlamada)],
@@ -5426,16 +5507,18 @@ const app = {
       ['Tipo', (a.clasificacion || []).join(', '), (b.clasificacion || []).join(', ')],
       ['Dirección', a.direccion, b.direccion], ['Barrio', a.barrio, b.barrio],
       ['Relato', corto(a.narrativa), corto(b.narrativa), !!limpio(a.narrativa) && limpio(a.narrativa) === limpio(b.narrativa)],
-      ['Víctimas', victimas(a), victimas(b)]
-    ].map(f => ({ n: f[0], a: String(f[1] || ''), b: String(f[2] || ''), igual: f[3] !== undefined ? f[3] : !!limpio(f[1]) && limpio(f[1]) === limpio(f[2]) }));
-    const igual = n => filas.find(f => f.n === n).igual;
+      ['Qué encontraron', corto(a.condiciones), corto(b.condiciones)], ['Qué hicieron', corto(a.acciones), corto(b.acciones)],
+      ['Víctimas', victimas(a), victimas(b)], ['Afectado', a.afectadoNombre, b.afectadoNombre], ['Comandante', a.comandanteNombre, b.comandanteNombre]
+    ].filter(f => f[1] || f[2]).map(f => ({ n: f[0], a: String(f[1] || ''), b: String(f[2] || ''), igual: f[3] !== undefined ? f[3] : !!limpio(f[1]) && limpio(f[1]) === limpio(f[2]) }));
+    const igual = n => filas.some(f => f.n === n && f.igual);
     const comunes = da.tipos.filter(t => db.tipos.includes(t));
     const coinciden = [comunes.length ? 'tipo (' + comunes.join(', ') + ')' : '', igual('Dirección') ? 'dirección' : '', igual('Barrio') ? 'barrio' : '',
-      metros <= 300 ? 'lugar en el mapa (a ' + metros + ' m)' : '', igual('Relato') ? 'relato' : '', mismoAutor ? 'quién lo hizo' : ''].filter(Boolean);
+      igual('Relato') ? 'relato' : '', igual('Afectado') ? 'persona afectada' : '', mismoAutor ? 'quién lo hizo' : ''].filter(Boolean);
     const lapso = min < 1 ? 'Misma hora de llamada.' : min < 60 ? min + ' min de diferencia en la llamada.' : (min / 60).toFixed(1).replace('.', ',').replace(',0', '') + ' h de diferencia en la llamada.';
+    const mapa = isNaN(metros) ? '' : ' En el mapa están a ' + (metros < 1000 ? metros + ' m.' : (metros / 1000).toFixed(1).replace('.', ',') + ' km.');
     const motivo = mismoAutor && igual('Relato') ? 'Parece el mismo reporte enviado dos veces.'
       : mismoAutor ? 'La misma persona hizo dos reportes parecidos.' : 'Dos personas distintas hicieron reportes parecidos.';
-    return { filas, coinciden, lapso, motivo };
+    return { filas, coinciden, lapso: lapso + mapa, motivo, porque: this._sonParecidos(da, db) };
   },
 
   // Cada pareja una sola vez, con el reporte más reciente primero.
@@ -5446,7 +5529,9 @@ const app = {
       if (vistas.has(k)) return;
       vistas.add(k); salida.push({ k, a, b });
     }));
-    return salida;
+    // Primero los más claros: el mismo relato.
+    const claro = p => /relato es el mismo/.test(this._sonParecidos(this._datosParecido(p.a), this._datosParecido(p.b))) ? 0 : 1;
+    return salida.map(p => [claro(p), p]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
   },
 
   _htmlPareja(p, i, total) {
@@ -5454,8 +5539,10 @@ const app = {
     const botones = x => '<div><button type="button" data-id="' + app._esc(x.id) + '" aria-label="Ver ' + app._esc(num(x)) + '" onclick="app.verReporteAdmin(this.dataset.id)">Ver</button>'
       + '<button type="button" class="borrar" data-id="' + app._esc(x.id) + '" data-consec="' + app._esc(x.consecutivo || '') + '" aria-label="Eliminar ' + app._esc(num(x)) + '" onclick="app.eliminarReporteAdmin(this.dataset.id, this.dataset.consec)">Eliminar</button></div>';
     return '<section class="rep-pareja" data-par="' + app._esc(p.k) + '"><h4>Pareja ' + (i + 1) + ' de ' + total + '</h4><p><b>' + app._esc(c.motivo) + '</b></p>'
+      + (c.porque ? '<p>Salen juntos porque ' + app._esc(c.porque) + '.</p>' : '')
       + '<p>Coinciden en: ' + app._esc(c.coinciden.join(', ') || 'la hora') + '. ' + app._esc(c.lapso) + '</p>'
       + '<div class="rep-dos rep-num"><b>' + app._esc(num(p.a)) + '</b><b>' + app._esc(num(p.b)) + '</b></div>'
+      + '<div class="rep-fila"><small>Fotos</small><div class="rep-dos">' + [p.a, p.b].map(x => '<div class="rep-fotos" data-rep="' + app._esc(x.id) + '" data-num="' + app._esc(num(x)) + '"><span>Cargando…</span></div>').join('') + '</div></div>'
       + c.filas.map(f => '<div class="rep-fila' + (f.igual ? ' igual' : '') + '"><small>' + app._esc(f.n) + (f.igual ? ': igual' : '') + '</small>'
         + (f.igual ? '<span>' + e(f.a) + '</span>' : '<div class="rep-dos"><span>' + e(f.a) + '</span><span>' + e(f.b) + '</span></div>') + '</div>').join('')
       + '<div class="rep-dos rep-acc">' + botones(p.a) + botones(p.b) + '</div>'
@@ -5475,7 +5562,7 @@ const app = {
     if (!n) this._soloRepetidos = false;
     caja.hidden = !n;
     caja.innerHTML = !n ? '' : '<p>' + n + ' reportes pueden estar repetidos, en ' + parejas + (parejas === 1 ? ' pareja.' : ' parejas.') + '</p>'
-      + (this._soloRepetidos ? '<small>Conserve el más completo. Abra los dos con "Ver" antes de eliminar: lo eliminado no se recupera.</small>' : '')
+      + (this._soloRepetidos ? '<small>Compare las fotos y el relato. Conserve el más completo: lo eliminado no se recupera.</small>' : '')
       + '<button type="button" onclick="app._verRepetidos()">' + (this._soloRepetidos ? 'Ver todos los reportes' : 'Comparar las parejas') + '</button>';
   },
 
@@ -5488,6 +5575,63 @@ const app = {
     lista.scrollTop = 0;
     const el = par && [...lista.querySelectorAll('.rep-pareja')].find(x => x.dataset.par === par);
     if (el) el.scrollIntoView({ block: 'start' });
+  },
+
+  /* Fotos de las parejas a la vista: de a 12 reportes por viaje, en orden, y se recuerdan hasta recargar la lista. */
+  _fotosRep: {},
+  async _cargarFotosParejas() {
+    this._pintarFotosParejas();
+    if (this._fotosRepOcupado) return;
+    this._fotosRepOcupado = true;
+    try {
+      for (;;) {
+        const faltan = [...new Set([...document.querySelectorAll('#listaReportesAdmin .rep-fotos')].map(x => x.dataset.rep))].filter(id => this._fotosRep[id] === undefined).slice(0, 12);
+        if (!faltan.length) break;
+        let d = null;
+        try {
+          const resp = await fetch(URL_BACKEND, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ accion: 'fotosDeReportes', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '', pase: this._pase || '', ids: faltan }) });
+          d = await resp.json();
+        } catch (e) {}
+        faltan.forEach(id => { this._fotosRep[id] = d && d.ok && d.fotos ? (Array.isArray(d.fotos[id]) ? d.fotos[id] : []) : null; });
+        this._pintarFotosParejas();
+      }
+    } finally { this._fotosRepOcupado = false; }
+  },
+
+  _pintarFotosParejas() {
+    document.querySelectorAll('#listaReportesAdmin .rep-fotos').forEach(c => {
+      const l = this._fotosRep[c.dataset.rep];
+      if (l === undefined || c.dataset.listo === '1') return;
+      c.dataset.listo = '1';
+      c.innerHTML = l === null ? '<span>No se pudieron cargar.</span><button type="button" onclick="app._reintentarFotos()">Reintentar</button>'
+        : !l.length ? '<span>Sin fotos</span>'
+        : l.map((u, i) => '<button type="button" class="rep-foto" data-url="' + app._esc(u) + '" aria-label="Ampliar foto ' + (i + 1) + ' de ' + app._esc(c.dataset.num) + '" onclick="app._verFotoRep(this)"><img loading="lazy" alt="" src="' + app._esc(this._imgDrive(u).replace('sz=w1600', 'sz=w400')) + '" onerror="this.parentElement.classList.add(\'sin\')"></button>').join('');
+    });
+  },
+
+  _reintentarFotos() {
+    Object.keys(this._fotosRep).forEach(id => { if (this._fotosRep[id] === null) delete this._fotosRep[id]; });
+    document.querySelectorAll('#listaReportesAdmin .rep-fotos').forEach(c => { if (this._fotosRep[c.dataset.rep] === undefined) { c.dataset.listo = ''; c.innerHTML = '<span>Cargando…</span>'; } });
+    this._cargarFotosParejas();
+  },
+
+  _verFotoRep(btn) {
+    this._cerrarFotoRep();
+    const m = document.createElement('div');
+    m.className = 'cbvi-modal-js visor-foto';
+    m.setAttribute('role', 'dialog'); m.setAttribute('aria-modal', 'true'); m.setAttribute('aria-label', btn.getAttribute('aria-label'));
+    m.innerHTML = '<p>' + app._esc(btn.closest('.rep-fotos').dataset.num) + '</p><img alt="Foto del reporte" src="' + app._esc(this._imgDrive(btn.dataset.url)) + '"><button type="button" onclick="app._cerrarFotoRep()">Cerrar</button>';
+    m.onclick = e => { if (e.target === m) this._cerrarFotoRep(); };
+    document.body.appendChild(m);
+    this._visorFoto = { m, volver: btn };
+    m.querySelector('button').focus();
+  },
+  _cerrarFotoRep() {
+    if (!this._visorFoto) return;
+    this._visorFoto.m.remove();
+    try { this._visorFoto.volver.focus({ preventScroll: true }); } catch (e) {}
+    this._visorFoto = null;
   },
 
   async _descartarRepetido(a, b) {
@@ -5512,6 +5656,7 @@ const app = {
     if (this._soloRepetidos) {
       const van = parejas.filter(p => reportes.includes(p.a) || reportes.includes(p.b));
       cont.innerHTML = van.map((p, i) => this._htmlPareja(p, i, van.length)).join('') || '<p>Ninguna pareja coincide con la búsqueda.</p>';
+      this._cargarFotosParejas();
       return;
     }
 
