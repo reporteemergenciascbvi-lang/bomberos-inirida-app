@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.80';
+const APP_VERSION = '6.81';
 const APP_VERSION_NOTAS = [
+  'v6.81: El reporte de incidente ahora se llena por pasos, un tema por pantalla. Usted responde qué hubo (víctimas, daños, apoyo) y solo ve lo que aplica. La app le avisa si algo falta o no concuerda y al final le muestra todo para revisar. Si prefiere el formulario de siempre, toque Ver todo el formulario. El barrio, vereda o comunidad ahora es obligatorio.',
   'v6.80: Panel de administración más despejado: tres pestañas (Reportes, Personal y Estación) y cada herramienta se abre al tocarla. El área de incendios de vegetación y quemas se anota solo en hectáreas, metros cuadrados o kilómetros cuadrados.',
   'v6.79: Corregido: los botones de la app vuelven a responder.',
   'v6.78: Refuerzo de seguridad interno (subidas de fotos y protección del navegador). No cambia nada visible.',
@@ -326,6 +327,35 @@ const UNIDADES_AREA = [
   { id: 'ha', nombre: 'ha', m2: 10000 },
   { id: 'm2', nombre: 'm²', m2: 1 },
   { id: 'km2', nombre: 'km²', m2: 1000000 }
+];
+
+/* Reporte por pasos: recorre el MISMO formulario, un tema por pantalla. Cada bloque del HTML lleva
+   data-paso con uno de estos ids; `si` = solo se muestra si esa pregunta de "aplica" se respondió Sí. */
+const PASOS_FORM = [
+  { id: 'tipo', titulo: '¿Qué pasó?', ayuda: 'Marque el tipo de incidente.' },
+  { id: 'cuando', titulo: '¿Cuándo fue?', ayuda: 'Hora de la llamada, salida, llegada y cierre.' },
+  { id: 'donde', titulo: '¿Dónde fue?', ayuda: 'El GPS llena lo que puede. Complete o corrija.' },
+  { id: 'aviso', titulo: '¿Quién avisó?', ayuda: 'Si el aviso fue anónimo, siga al siguiente paso.' },
+  { id: 'relato', titulo: '¿Qué reportaron y qué encontraron?', ayuda: 'Puede dictarlo con el micrófono del teclado.' },
+  { id: 'fotos', titulo: 'Fotos del incidente', ayuda: 'Hasta 6. Si no tiene, siga.' },
+  { id: 'equipo', titulo: '¿Quiénes atendieron?', ayuda: 'Agregue cada vehículo con su personal y marque con ⭐ a quien dirigió.' },
+  { id: 'acciones', titulo: '¿Qué hizo el cuerpo de bomberos?', ayuda: 'Cuéntelo en orden, paso a paso.' },
+  { id: 'aplica', titulo: '¿Qué más hubo?', ayuda: 'Responda Sí o No. Solo verá lo que aplica.' },
+  { id: 'victimas', si: 'victimas', titulo: 'Víctimas', ayuda: 'Ponga los números y agregue a cada persona.' },
+  { id: 'danos', si: 'danos', titulo: 'Daños y afectados', ayuda: 'Llene solo lo que hubo. Lo demás queda en cero.' },
+  { id: 'afectado', si: 'afectado', titulo: 'Propietario o responsable', ayuda: 'La persona a cargo del lugar. Pídale que firme.' },
+  { id: 'causa', si: 'causa', titulo: '¿Por qué ocurrió?', ayuda: 'Marque la causa y anote lo que la apoya.' },
+  { id: 'orgs', si: 'orgs', titulo: '¿Quién más apoyó?', ayuda: 'Agregue cada entidad o persona.' },
+  { id: 'notas', titulo: 'Observaciones y recomendaciones', ayuda: 'Opcional. Si no hay nada más, siga.' },
+  { id: 'firma', titulo: 'Firma del comandante', ayuda: 'Revise los datos de quien autoriza el reporte y firme.' },
+  { id: 'revisar', titulo: 'Revise y envíe', ayuda: 'Toque cualquier línea para cambiarla.' }
+];
+const PREGUNTAS_FORM = [
+  { k: 'victimas', q: '¿Hubo personas heridas, fallecidas, desaparecidas o rescatadas?' },
+  { k: 'danos', q: '¿Hubo daños o familias afectadas?' },
+  { k: 'afectado', q: '¿Había un dueño o responsable del lugar?' },
+  { k: 'causa', q: '¿Se conoce o sospecha la causa?' },
+  { k: 'orgs', q: '¿Apoyó otra entidad o persona?' }
 ];
 
 const CAUSAS = [
@@ -1487,6 +1517,7 @@ const app = {
     if (pantallaId === 'pantallaAsistencia') { this.cargarPantallaAsistencia(); }
     if (pantallaId === 'pantallaOperatividad') { this.cargarOperatividad(); }
     if (pantallaId === 'pantallaDeudores') { this.cargarPantallaDeudores(); }
+    if (pantallaId === 'pantallaForm') { this._pasosIniciar(); }
     if (pantallaId === 'pantallaMapa') { this.cargarPantallaMapa(); }
     if (pantallaId === 'pantallaAcercaDe') { this._pintarAcercaDe(); }
     if (pantallaId === 'pantallaEDAN') { this.cargarListaEDAN(); }       // v6.67
@@ -1580,6 +1611,7 @@ const app = {
   },
 
   async atras() {
+    if (this.pantallaActual === 'pantallaForm' && this._pasosActivo && this._pasosAtras()) return;
     // v6.33: red de seguridad unificada (formulario + asistencia + actividad).
     if (!(await this._confirmarSalidaSiSucio())) return;
 
@@ -3244,6 +3276,7 @@ const app = {
     r.operadorTel = this.usuario?.telefono || '';
 
     r.firmas = { ...this.firmas };
+    if (this._pasosActivo) r._pasos = { paso: this._paso, resp: { ...this._pasosResp } };
     return r;
   },
 
@@ -3416,6 +3449,7 @@ const app = {
   },
 
   actualizarProgreso() {
+    if (this._pasosActivo) { this._pasosBarra(); return; }
     const total = 13;
     let llenas = 0;
     if (document.getElementById('f_reporta_nombre').value) llenas++;
@@ -3435,6 +3469,351 @@ const app = {
     const pct = Math.min(100, Math.round((llenas / total) * 100));
     document.getElementById('progresoFill').style.width = pct + '%';
     document.getElementById('progresoTexto').textContent = pct + '%';
+  },
+
+  // ==================== REPORTE POR PASOS ====================
+  _pasosActivo: false,
+  _pasosResp: {},
+  _paso: 'tipo',
+
+  _pasosIniciar() {
+    const r = this.reporteActual || {};
+    if (this._pasosId !== r.id) {
+      const g = r._pasos || {};
+      this._pasosId = r.id;
+      this._pasosResp = Object.assign({}, g.resp);
+      this._paso = g.paso || 'tipo';
+      this._pasoVolver = false;
+    }
+    let completo = false;
+    try { completo = localStorage.getItem('form_completo') === '1'; } catch (e) {}
+    const borrador = !this._modoEdicionAdmin && (!r.estado || r.estado === 'borrador');
+    this._pasosModo(borrador && !completo);
+  },
+
+  _pasosAlternar() {
+    const activar = !this._pasosActivo;
+    try { localStorage.setItem('form_completo', activar ? '0' : '1'); } catch (e) {}
+    this._pasosModo(activar);
+    window.scrollTo(0, 0);
+  },
+
+  _pasosModo(activo) {
+    this._pasosActivo = activo;
+    const f = document.getElementById('pantallaForm');
+    f.classList.toggle('por-pasos', activo);
+    f.classList.remove('ver-ayuda');
+    document.getElementById('btnModoForm').textContent = activo ? 'Ver todo el formulario' : 'Llenar por pasos';
+    document.getElementById('pasoModo').hidden = !!this._modoEdicionAdmin;
+    if (activo) {
+      const r = this.leerFormulario();
+      PREGUNTAS_FORM.forEach(p => { if (this._pasoTieneDatos(p.k, r)) this._pasosResp[p.k] = 'si'; });
+      this._pasosPintarPreguntas();
+      this._pasosIr(this._paso);
+    } else {
+      f.classList.remove('paso-final');
+      f.querySelectorAll('.paso-no').forEach(e => e.classList.remove('paso-no'));
+      this.redibujarFirmasGuardadas();
+      this.actualizarProgreso();
+    }
+  },
+
+  _pasosLista() { return PASOS_FORM.filter(p => !p.si || this._pasosResp[p.si] === 'si'); },
+
+  _pasosIr(id) {
+    const lista = this._pasosLista();
+    const paso = lista.find(p => p.id === id) || lista.find(p => p.id === 'aplica');
+    this._paso = paso.id;
+    const f = document.getElementById('pantallaForm');
+    f.querySelectorAll('[data-paso]').forEach(e => e.classList.toggle('paso-no', e.dataset.paso !== paso.id));
+    f.querySelectorAll('.seccion-form:not([data-paso])').forEach(s =>
+      s.classList.toggle('paso-no', !s.querySelector('[data-paso="' + paso.id + '"]')));
+    // Hectáreas solo aplica a fuego en vegetación (allí se pide en el primer paso). Si ya trae un valor, se muestra.
+    const ha = document.getElementById('f_hectareas');
+    const conArea = [...f.querySelectorAll('[data-grupo="clasificacion"]:checked')].some(c => TIPOS_CON_AREA.includes(c.value));
+    ha.closest('.campo').classList.toggle('paso-no', !conArea && !(+ha.value > 0));
+    document.getElementById('toast').classList.remove('visible');   // el aviso era del paso anterior
+    f.classList.remove('ver-ayuda');
+    f.classList.toggle('paso-final', paso.id === 'revisar');
+    document.getElementById('pasoTitulo').textContent = paso.titulo;
+    document.getElementById('pasoAyuda').textContent = paso.ayuda;
+    document.getElementById('btnPasoAyuda').hidden = !f.querySelector('.seccion-form:not(.paso-no) .ayuda-seccion');
+    document.getElementById('btnPasoAyuda').setAttribute('aria-expanded', 'false');
+    document.getElementById('btnPasoAtras').disabled = lista[0].id === paso.id;
+    document.getElementById('btnPasoSiguiente').textContent = this._pasoVolver ? 'Volver a la revisión' : 'Siguiente';
+    if (paso.id === 'revisar') { this._pasoVolver = false; this._pasosPintarRevision(); }
+    this._pasosBarra();
+    window.scrollTo(0, 0);
+    try { document.getElementById('pasoTitulo').focus({ preventScroll: true }); } catch (e) {}
+    // Al volver a mostrarse, el recuadro de firma cambia de tamaño y se borra: se repinta lo guardado.
+    if (paso.id === 'firma' || paso.id === 'afectado') requestAnimationFrame(() => requestAnimationFrame(() => this.redibujarFirmasGuardadas()));
+  },
+
+  _pasosBarra() {
+    const lista = this._pasosLista();
+    const i = lista.findIndex(p => p.id === this._paso);
+    document.getElementById('progresoFill').style.width = Math.round(((i + 1) / lista.length) * 100) + '%';
+    document.getElementById('progresoTexto').textContent = 'Paso ' + (i + 1) + ' de ' + lista.length;
+  },
+
+  _pasosVerAyuda(btn) {
+    btn.setAttribute('aria-expanded', String(document.getElementById('pantallaForm').classList.toggle('ver-ayuda')));
+  },
+
+  _pasosGuardarSalir() { return this.guardarBorrador(); },
+
+  _pasoDeCampo(id) {
+    const el = document.getElementById(id);
+    const b = el && el.closest('[data-paso]');
+    return b ? b.dataset.paso : 'tipo';
+  },
+
+  _pasosFaltantes(id, r) {
+    const f = [];
+    if (id === 'tipo' && !r.clasificacion.length && !r.clasificacionOtra.trim()) f.push(['f_clasif_otra', 'el tipo de incidente']);
+    if (id === 'cuando' && !r.fechaLlamada) f.push(['f_fecha_llamada', 'la fecha de la llamada']);
+    if (id === 'donde' && !r.direccion.trim()) f.push(['f_direccion', 'la dirección']);
+    if (id === 'donde' && !r.barrio.trim()) f.push(['f_barrio', 'el barrio, vereda o comunidad']);
+    if (id === 'relato' && !r.narrativa.trim()) f.push(['f_narrativa', 'la narrativa inicial']);
+    if (id === 'firma' && !r.comandanteNombre.trim()) f.push(['f_comandante_nombre', 'el nombre del comandante']);
+    if (id === 'aplica') PREGUNTAS_FORM.filter(p => !this._pasosResp[p.k]).forEach(p => f.push(['preg_' + p.k, 'responder: ' + p.q]));
+    return f;
+  },
+
+  async _pasosSiguiente(btn) {
+    const id = this._paso;
+    let destino = '';
+    await this._conBloqueo(btn, 'Siguiente', async () => {
+      const r = this.leerFormulario();
+      const faltan = this._pasosFaltantes(id, r);
+      if (faltan.length) {
+        faltan.forEach(x => this._marcarCampoFalta(x[0]));
+        try { document.getElementById(faltan[0][0]).scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+        this.toast(id === 'aplica' ? 'Responda Sí o No en las preguntas marcadas' : 'Falta ' + faltan[0][1], 'error');
+        return;
+      }
+      const choques = this._pasosHallazgos(r).filter(h => h.paso === id && h.nivel === 'choque');
+      if (choques.length) {
+        const seguir = await this._confirmarAsync('⚠️ <b>Revise esto antes de seguir:</b><br><br>'
+          + choques.map(h => '• ' + this._esc(h.texto)).join('<br><br>'), 'Seguir así', 'Corregir');
+        if (!seguir) return;
+      }
+      const lista = this._pasosLista();
+      const sig = lista[lista.findIndex(p => p.id === id) + 1];
+      destino = this._pasoVolver ? 'revisar' : sig.id;
+    });
+    // Fuera del candado: _conBloqueo repone el texto del botón al terminar.
+    if (destino) { this._pasosIr(destino); this._programarAutoguardado(); }
+  },
+
+  _pasosAtras() {
+    const lista = this._pasosLista();
+    const i = lista.findIndex(p => p.id === this._paso);
+    if (i <= 0) return false;
+    this._pasoVolver = false;
+    this._pasosIr(lista[i - 1].id);
+    return true;
+  },
+
+  _pasosIrDesdeRevision(id) {
+    this._pasoVolver = true;
+    this._pasosIr(id);
+  },
+
+  _pasosPintarPreguntas() {
+    document.getElementById('pasoPreguntas').innerHTML = PREGUNTAS_FORM.map(p =>
+      '<div class="paso-preg" id="preg_' + p.k + '"><p id="pregt_' + p.k + '">' + this._esc(p.q) + '</p><div role="group" aria-labelledby="pregt_' + p.k + '">'
+      + [['si', 'Sí'], ['no', 'No']].map(o => '<button type="button" data-k="' + p.k + '" data-v="' + o[0] + '" aria-pressed="' + (this._pasosResp[p.k] === o[0]) + '" onclick="app._pasosResponder(this)">' + o[1] + '</button>').join('')
+      + '</div></div>').join('');
+  },
+
+  _pasoTieneDatos(k, r) {
+    const t = (...c) => c.some(x => String(x || '').trim());
+    if (k === 'victimas') return !!(r.muertos || r.heridos || r.desaparecidos || r.victimas.length);
+    if (k === 'danos') return !!(r.personasAfectadas || r.familiasAfectadas || r.viviendasDestruidas || r.viviendasAveriadas || r.viasAfectadas || r.puentesAfectados || r.perdidaEstimada || t(r.areasAfectadas));
+    if (k === 'afectado') return t(r.afectadoNombre, r.afectadoCC, r.afectadoCel) || !!(r.firmas && r.firmas.afectado);
+    if (k === 'causa') return !!r.causas.length || t(r.causaProbable, r.evidencias, r.causaConfirmada, r.zonaOrigen);
+    if (k === 'orgs') return !!r.organizaciones.length;
+    return false;
+  },
+
+  _pasoVaciar(k) {
+    const pon = (ids, v) => ids.forEach(id => { document.getElementById(id).value = v; });
+    if (k === 'victimas') { pon(['f_muertos', 'f_heridos', 'f_desaparecidos'], 0); document.getElementById('tablaVictimas').innerHTML = ''; }
+    if (k === 'danos') { pon(['f_personas_afectadas', 'f_familias_afectadas', 'f_viv_destruidas', 'f_viv_averiadas', 'f_vias', 'f_puentes', 'f_perdida'], 0); pon(['f_areas_afectadas'], ''); }
+    if (k === 'afectado') { pon(['f_afectado_nombre', 'f_afectado_cc', 'f_afectado_cel'], ''); this.limpiarFirma('firmaAfectado'); }
+    if (k === 'causa') { document.querySelectorAll('[data-grupo="causas"]').forEach(c => { c.checked = false; }); pon(['f_causa_prob', 'f_evidencias', 'f_causa_confirm', 'f_origen'], ''); }
+    if (k === 'orgs') document.getElementById('tablaOrgs').innerHTML = '';
+  },
+
+  async _pasosResponder(btn) {
+    const k = btn.dataset.k, v = btn.dataset.v;
+    if (v === 'no' && this._pasoTieneDatos(k, this.leerFormulario())) {
+      const quitar = await this._confirmarAsync('Ya había datos en esa parte. Si responde <b>No</b>, se borran de este reporte.', 'Borrar esos datos', 'Conservarlos');
+      if (!quitar) return;
+      this._pasoVaciar(k);
+    }
+    this._pasosResp[k] = v;
+    btn.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+    btn.closest('.paso-preg').classList.remove('cbvi-campo-error');
+    this._pasosBarra();
+    this._programarAutoguardado();
+  },
+
+  _pasosHallazgos(r) {
+    let desconocidos = [];
+    try { desconocidos = this._nombresDesconocidosEnForm(); } catch (e) {}
+    try { return this._inconsistencias(r, this._pasosResp, desconocidos); } catch (e) { return []; }
+  },
+
+  /* Palabras del relato, salvo que vengan negadas ("sin heridos", "no hubo lesionados"). */
+  _relatoMenciona(texto, patron) {
+    const t = String(texto || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const re = new RegExp('\\b(?:' + patron + ')[a-z]*', 'g');
+    let m;
+    while ((m = re.exec(t))) {
+      const antes = t.slice(Math.max(0, m.index - 45), m.index).split(/[.,;:\n]/).pop();
+      if (!/\b(sin|no|ni|ningun|ninguna|nadie)\b/.test(antes)) return m[0];
+    }
+    return '';
+  },
+
+  /* Pura. nivel 'choque' = dos datos que no concuerdan (pregunta en el paso); 'dato' = algo útil que
+     falta (solo en la revisión). Nada de esto impide enviar. */
+  _inconsistencias(r, resp, desconocidos) {
+    const h = [];
+    const choque = (paso, texto, arreglo) => h.push({ nivel: 'choque', paso, texto, arreglo: arreglo || '' });
+    const dato = (paso, texto) => h.push({ nivel: 'dato', paso, texto });
+    const vacio = v => !String(v || '').trim();
+    const tipos = r.clasificacion || [];
+    const de = lista => tipos.filter(t => lista.includes(t));
+    const datos = k => this._pasoTieneDatos(k, r);
+
+    if (tipos.includes('Búsqueda y rescate') && vacio(r.clasificacionOtra)) choque('tipo', 'Marcó Búsqueda y rescate: escriba en "Otra" la modalidad (persona extraviada, acuática, etc.).');
+    else if (tipos.includes('Otra') && vacio(r.clasificacionOtra)) choque('tipo', 'Marcó "Otra": escriba cuál fue.');
+    this._avisosVegetacion(r).forEach(a => choque('tipo', a));
+    if (r.hectareas > 0 && !de(TIPOS_CON_AREA).length) choque('tipo', 'Hay ' + this._fmtCO(r.hectareas) + ' ha anotadas, pero el tipo marcado no es de fuego en vegetación.', 'hectareas');
+
+    this._horasFueraDeOrden(r).forEach(m => choque('cuando', 'La hora de ' + m.nombre.toLowerCase() + ' quedó antes que la de ' + m.antesDe.toLowerCase() + '.'));
+    const futuras = [['llamada', r.fechaLlamada], ['salida', r.fechaSalida], ['llegada', r.fechaLlegada], ['cierre', r.fechaCierre]]
+      .filter(x => new Date(x[1] || 0).getTime() > Date.now() + 600000).map(x => x[0]);
+    if (futuras.length) choque('cuando', 'Fecha en el futuro: ' + futuras.join(', ') + '.');
+    const sinHora = [['salida', r.fechaSalida], ['llegada', r.fechaLlegada], ['cierre', r.fechaCierre]].filter(x => vacio(x[1])).map(x => x[0]);
+    if (sinHora.length) dato('cuando', 'Sin hora de ' + sinHora.join(', ') + ': no se pueden calcular los tiempos de respuesta.');
+
+    if (!r.gps) dato('donde', 'Sin coordenadas: el incidente no saldrá en el mapa.');
+    const telMalo = v => { const n = String(v || '').replace(/\D/g, '').replace(/^57(?=\d{10}$)/, '').length; return !vacio(v) && n !== 7 && n !== 10; };
+    if (telMalo(r.reportaTel)) choque('aviso', 'El teléfono de quien avisó no tiene 10 dígitos (o 7 si es fijo).');
+    if (vacio(r.condiciones)) dato('relato', 'No contó qué encontraron al llegar.');
+    if (!(r.fotos || []).length) dato('fotos', 'Sin fotos.');
+
+    const recursos = r.recursos || [];
+    if (!recursos.length) choque('equipo', 'No agregó ningún vehículo ni personal.');
+    else {
+      const donde = {};
+      recursos.forEach((x, i) => [x.responsable].concat(x.personal || []).filter(n => !vacio(n)).forEach(n => {
+        const k = this._normNombre(n); (donde[k] = donde[k] || { n, en: new Set() }).en.add(i);
+      }));
+      Object.values(donde).filter(x => x.en.size > 1).forEach(x => choque('equipo', x.n + ' aparece en más de un recurso.'));
+      if (!Object.keys(donde).length) choque('equipo', 'Hay recursos, pero ninguna persona anotada.');
+      else if (vacio(r.comandanteIncidente)) dato('equipo', 'Nadie está marcado con ⭐ como comandante de incidente.');
+    }
+    if ((desconocidos || []).length) choque('equipo', 'No están en la base de bomberos: ' + desconocidos.join(', ') + '. Un nombre mal escrito duplica datos en Operatividad.');
+    if (vacio(r.acciones)) choque('acciones', 'No contó qué se hizo para atender el incidente.');
+
+    const relato = [r.narrativa, r.condiciones, r.acciones].join('. ');
+    if (resp.victimas === 'no') {
+      const t = de(['Primeros auxilios', 'Traslado', 'Rescate vehicular', 'Rescate en altura', 'Rescate acuático', 'Búsqueda y rescate']);
+      if (t.length) choque('aplica', 'Marcó ' + t.join(', ') + ', pero respondió que no hubo personas heridas ni rescatadas.');
+      else if (!tipos.includes('Rescate animal')) {
+        const p = this._relatoMenciona(relato, 'herid[oa]|lesionad[oa]|fallecid[oa]|muert[oa]s?\\b|desaparecid[oa]');
+        if (p) choque('aplica', 'El relato menciona "' + p + '", pero respondió que no hubo víctimas.');
+      }
+    }
+    if (resp.danos === 'no') {
+      const t = de(['Incendio estructural', 'Incendio vehicular', 'Colapso estructural', 'Inundación / desastre natural']);
+      if (t.length) choque('aplica', 'Marcó ' + t.join(', ') + ', pero respondió que no hubo daños.');
+    }
+    if (resp.orgs === 'no') {
+      const p = this._relatoMenciona(relato, 'policia|ejercito|armada\\b|defensa civil|cruz roja|ambulancia');
+      if (p) choque('aplica', 'El relato menciona "' + p + '", pero respondió que no apoyó otra entidad.');
+    }
+
+    const v = r.victimas || [];
+    const blanca = f => Object.keys(f).every(k => k === 'tipo' || vacio(f[k]));
+    if (resp.victimas === 'si' && !datos('victimas')) choque('victimas', 'Respondió que sí hubo víctimas, pero no anotó ninguna.');
+    if (v.some(blanca)) choque('victimas', 'Hay una víctima en blanco: complétela o quítela.');
+    [['Lesionado', r.heridos, 'heridos'], ['Fallecido', r.muertos, 'muertos']].forEach(x => {
+      const n = v.filter(f => f.tipo === x[0] && !blanca(f)).length;
+      if (n > x[1] || (v.length && n < x[1])) choque('victimas', 'Puso ' + x[1] + ' ' + x[2] + ', pero en la lista hay ' + n + '.');
+    });
+    if (!v.length && (r.heridos || r.muertos)) dato('victimas', 'Hay heridos o muertos en los números, pero nadie en la lista.');
+    if (resp.victimas === 'si' && tipos.includes('Traslado') && !v.some(f => !vacio(f.traslado))) choque('victimas', 'Marcó Traslado: anote a dónde llevaron a la persona.');
+
+    if (resp.danos === 'si' && !datos('danos')) choque('danos', 'Respondió que sí hubo daños, pero todo está en cero.');
+    if (r.personasAfectadas > 0 && r.familiasAfectadas > r.personasAfectadas) choque('danos', 'Hay más familias que personas afectadas.');
+
+    if (resp.afectado === 'si') {
+      if (vacio(r.afectadoNombre)) choque('afectado', 'Falta el nombre del propietario o responsable.');
+      if (telMalo(r.afectadoCel)) choque('afectado', 'El celular del responsable no tiene 10 dígitos.');
+      if (!(r.firmas && r.firmas.afectado)) dato('afectado', 'Sin firma del propietario o responsable.');
+    }
+
+    const causas = r.causas || [];
+    if (resp.causa === 'si' && !datos('causa')) choque('causa', 'Respondió que se conoce la causa, pero no anotó ninguna.');
+    if (causas.includes('En investigación') && !vacio(r.causaConfirmada)) choque('causa', 'Marcó "En investigación", pero también escribió una causa confirmada.');
+    const familias = new Set(causas.map(c => (c.match(/^(Accidental|Técnica|Intencional|Natural)/) || [])[1]).filter(Boolean));
+    if (familias.has('Intencional') && familias.size > 1) choque('causa', 'Marcó causa intencional junto con ' + [...familias].filter(x => x !== 'Intencional').join(' y ').toLowerCase() + '.');
+
+    if (resp.orgs === 'si' && !datos('orgs')) choque('orgs', 'Respondió que hubo apoyo, pero no agregó ninguna entidad.');
+    if ((r.organizaciones || []).some(blanca)) choque('orgs', 'Hay una entidad en blanco: complétela o quítela.');
+    if (!(r.firmas && r.firmas.comandante)) dato('firma', 'Sin firma del comandante.');
+    return h;
+  },
+
+  _pasosResumen(r) {
+    const corto = t => { t = String(t || '').trim(); return t.length > 70 ? t.slice(0, 70) + '…' : t; };
+    const n = (c, uno, varios) => c ? c + ' ' + (c === 1 ? uno : varios) : '';
+    const junta = a => a.filter(Boolean).join(' · ');
+    return {
+      tipo: junta([r.clasificacion.join(', '), r.clasificacionOtra]),
+      cuando: String(r.fechaLlamada || '').replace('T', ' '),
+      donde: junta([r.direccion, r.barrio]),
+      aviso: junta([r.reportaNombre, r.reportaTel]),
+      relato: corto(r.narrativa), fotos: n(r.fotos.length, 'foto', 'fotos'),
+      equipo: junta([n(r.recursos.length, 'recurso', 'recursos'), n(r.totalPersonal, 'persona', 'personas')]),
+      acciones: corto(r.acciones),
+      aplica: PREGUNTAS_FORM.filter(p => this._pasosResp[p.k] === 'si').length + ' de ' + PREGUNTAS_FORM.length + ' con Sí',
+      victimas: junta([n(r.heridos, 'herido', 'heridos'), n(r.muertos, 'muerto', 'muertos'), n(r.desaparecidos, 'desaparecido', 'desaparecidos'), n(r.victimas.length, 'en la lista', 'en la lista')]),
+      danos: junta([n(r.personasAfectadas, 'persona', 'personas'), n(r.viviendasDestruidas + r.viviendasAveriadas, 'vivienda', 'viviendas'), corto(r.areasAfectadas)]),
+      afectado: r.afectadoNombre, causa: corto(r.causas.join(', ') || r.causaProbable),
+      orgs: corto(r.organizaciones.map(o => o.entidad).filter(Boolean).join(', ')),
+      notas: corto(r.observaciones || r.recomendaciones), firma: r.comandanteNombre
+    };
+  },
+
+  _pasosPintarRevision() {
+    const r = this.leerFormulario();
+    const hallazgos = this._pasosHallazgos(r);
+    const grupo = (nivel, titulo) => {
+      const l = hallazgos.filter(h => h.nivel === nivel);
+      if (!l.length) return '';
+      return '<div class="paso-hallazgos ' + nivel + '"><h4>' + titulo + '</h4>' + l.map(h => '<div class="paso-hallazgo"><p>' + this._esc(h.texto) + '</p>'
+        + (h.arreglo === 'hectareas' ? '<button type="button" onclick="app._pasosQuitarHectareas()">Quitar</button>' : '')
+        + '<button type="button" data-p="' + h.paso + '" onclick="app._pasosIrDesdeRevision(this.dataset.p)">' + (nivel === 'choque' ? 'Corregir' : 'Agregar') + '</button></div>').join('') + '</div>';
+    };
+    const res = this._pasosResumen(r);
+    document.getElementById('pasoRevision').innerHTML =
+      (grupo('choque', 'No concuerda') + grupo('dato', 'Le falta, pero puede enviar así') || '<p class="paso-bien">Todo concuerda. Puede enviar el reporte.</p>')
+      + '<div class="paso-resumen">' + this._pasosLista().filter(p => p.id !== 'revisar').map(p =>
+        '<button type="button" data-p="' + p.id + '" onclick="app._pasosIrDesdeRevision(this.dataset.p)"><span>' + this._esc(p.titulo) + '</span><b>' + this._esc(res[p.id] || 'Sin llenar') + '</b></button>').join('') + '</div>';
+  },
+
+  _pasosQuitarHectareas() {
+    document.getElementById('f_hectareas').value = 0;
+    document.getElementById('f_veg_area').value = '';
+    this._programarAutoguardado();
+    this._pasosPintarRevision();
   },
 
   // ==================== GUARDAR Y ENVIAR ====================
@@ -3474,15 +3853,19 @@ const app = {
     // v5.63 (BUG doble click): si ya está enviando, ignorar toques extra
     if (this._enviandoReporte) return;
     const r = this.leerFormulario();
-    if (!r.narrativa || !r.direccion || !r.comandanteNombre || !r.fechaLlamada) {
+    // Un reporte ya numerado puede ser anterior a que el barrio fuera obligatorio: no se le exige al editar.
+    const sinBarrio = !r.barrio.trim() && !r.consecutivo;
+    if (!r.narrativa || !r.direccion || !r.comandanteNombre || !r.fechaLlamada || sinBarrio) {
       // v6.38: en vez de un aviso genérico, se MARCA y SACUDE cada campo que falta
       // y la app te LLEVA al primero (antes había que buscarlo en un formulario largo).
       const faltantes = [
         ['f_fecha_llamada', !r.fechaLlamada, 'la fecha de la llamada'],
         ['f_direccion', !r.direccion, 'la dirección'],
+        ['f_barrio', sinBarrio, 'el barrio, vereda o comunidad'],
         ['f_narrativa', !r.narrativa, 'la narrativa inicial'],
         ['f_comandante_nombre', !r.comandanteNombre, 'el comandante en el lugar']
       ].filter(x => x[1]);
+      if (this._pasosActivo) this._pasosIr(this._pasoDeCampo(faltantes[0][0]));
       faltantes.forEach(x => this._marcarCampoFalta(x[0]));
       const primero = document.getElementById(faltantes[0][0]);
       if (primero) {
@@ -3492,22 +3875,24 @@ const app = {
       this.toast('Falta ' + faltantes[0][2] + (faltantes.length > 1 ? ' (y ' + (faltantes.length - 1) + ' más marcados en rojo)' : ''), 'error');
       return;
     }
-    // v5.63 (BUG anti-tontos): nombres que no están en la base → confirmar
-    try {
-      const desconocidos = this._nombresDesconocidosEnForm();
-      if (desconocidos.length) {
-        const seguir = await this._confirmarAsync(
-          '⚠️ <b>Estos nombres NO están en la base de bomberos:</b><br><br>'
-          + desconocidos.map(n => '• ' + n).join('<br>')
-          + '<br><br>Revisa que estén bien escritos (usa el autocompletado). Nombres mal escritos duplican datos en Operatividad.',
-          'Enviar así', 'Corregir');
-        if (!seguir) return;
-      }
-    } catch(eV) { /* validación nunca debe romper el envío */ }
-    // v6.75: horas en desorden → confirmar antes de enviar
-    try { if (!(await this._confirmarOrdenDeHoras(r))) return; } catch (eH) { /* nunca rompe el envío */ }
-    // v6.77: fuego en vegetación mal clasificado o sin área → confirmar antes de enviar
-    try { if (!(await this._confirmarAvisosVegetacion(r))) return; } catch (eV2) { /* nunca rompe el envío */ }
+    if (!this._pasosActivo) {   // por pasos, estos avisos ya salieron en cada paso y en la revisión
+      // v5.63 (BUG anti-tontos): nombres que no están en la base → confirmar
+      try {
+        const desconocidos = this._nombresDesconocidosEnForm();
+        if (desconocidos.length) {
+          const seguir = await this._confirmarAsync(
+            '⚠️ <b>Estos nombres NO están en la base de bomberos:</b><br><br>'
+            + desconocidos.map(n => '• ' + n).join('<br>')
+            + '<br><br>Revisa que estén bien escritos (usa el autocompletado). Nombres mal escritos duplican datos en Operatividad.',
+            'Enviar así', 'Corregir');
+          if (!seguir) return;
+        }
+      } catch(eV) { /* validación nunca debe romper el envío */ }
+      // v6.75: horas en desorden → confirmar antes de enviar
+      try { if (!(await this._confirmarOrdenDeHoras(r))) return; } catch (eH) { /* nunca rompe el envío */ }
+      // v6.77: fuego en vegetación mal clasificado o sin área → confirmar antes de enviar
+      try { if (!(await this._confirmarAvisosVegetacion(r))) return; } catch (eV2) { /* nunca rompe el envío */ }
+    }
     this._enviandoReporte = true;
     if (btn) { btn.disabled = true; btn.style.opacity='0.65'; btn.innerHTML='<span class="ld-sirena"></span> Enviando...'; }
     try {
@@ -3561,6 +3946,7 @@ const app = {
     this._syncEnCurso.add(reporte.id);
     try {
       const payload = { ...reporte, token: this.config.token || '' };
+      delete payload._pasos;   // avance del formulario: solo le sirve a este teléfono
       // Usamos modo 'cors' para PODER LEER la respuesta del servidor
       // El servidor devuelve el consecutivo asignado oficialmente
       const resp = await fetch(this.config.urlBackend, {

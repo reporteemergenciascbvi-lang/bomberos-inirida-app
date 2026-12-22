@@ -1,4 +1,5 @@
-/* Service Worker v6.80 - CBVI Reportes
+/* Service Worker v6.81 - CBVI Reportes
+   v6.81: reporte de incidente por pasos, con aviso de inconsistencias.
    v6.80: panel de administración en pestañas; unidades de área solo ha, m² y km².
    v6.79: la CSP vuelve a permitir los onclick; en v6.78 quedaron bloqueados todos los botones.
    v6.78: validación de MIME en subidas de fotos, CSP sin unsafe-inline y ADMIN_EMAILS fuera del front.
@@ -17,7 +18,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-80';
+const CACHE = 'bomberos-inirida-v6-81';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
