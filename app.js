@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.83';
+const APP_VERSION = '6.84';
 const APP_VERSION_NOTAS = [
+  'v6.84: Posibles reportes repetidos marcados en la lista del administrador, también los que ya estaban guardados. Un botón muestra solo esos, juntos para compararlos, y otro quita la marca cuando no son el mismo incidente.',
   'v6.83: Reporte más fácil de llenar. Los tipos de incidente van por grupos y cada uno dice cuándo marcarlo. El lugar se puede marcar moviendo un mapa. Si un nombre no está en la base, la app ofrece los parecidos. Víctimas: los números y la lista se cuadran solos y solo se pide lo que aplica. Si el incidente parece ya reportado, la app avisa antes de enviarlo.',
   'v6.82: Mapeo correcto al RUE. Los tipos Quema prohibida y Quema de basura o llantas ahora apuntan a los dos textos oficiales del catálogo de 48 eventos (sin esto, el RUE los rechazaría como evento inexistente). Nada cambia en los reportes ya guardados.',
   'v6.81: El reporte de incidente ahora se llena por pasos, un tema por pantalla. Usted responde qué hubo (víctimas, daños, apoyo) y solo ve lo que aplica. La app le avisa si algo falta o no concuerda y al final le muestra todo para revisar. Si prefiere el formulario de siempre, toque Ver todo el formulario. El barrio, vereda o comunidad ahora es obligatorio.',
@@ -5322,13 +5323,82 @@ const app = {
     }
   },
 
+  // ==================== POSIBLES REPETIDOS (lista del administrador) ====================
+  _noRepetidos() {
+    try { const l = JSON.parse(localStorage.getItem('no_repetidos') || '[]'); return Array.isArray(l) ? l : []; } catch (e) { return []; }
+  },
+
+  _claveRepetido(a, b) { return [String(a), String(b)].sort().join('|'); },
+
+  /* Misma regla que el aviso del formulario. Ordena por fecha y solo compara lo que cae en 12 horas.
+     Devuelve Map(reporte → parecidos). Se calcula en cada pintada: la lista cambia al editar o eliminar. */
+  _marcarRepetidos(reportes) {
+    const vistos = new Set(this._noRepetidos());
+    const l = reportes.map(r => ({ r: r, d: this._datosParecido(r) })).filter(x => !isNaN(x.d.t)).sort((a, b) => a.d.t - b.d.t);
+    const pares = new Map();
+    const unir = (a, b) => { if (!pares.has(a)) pares.set(a, []); pares.get(a).push(b); };
+    for (let i = 0; i < l.length; i++) {
+      for (let j = i + 1; j < l.length && l[j].d.t - l[i].d.t <= 12 * 3600000; j++) {
+        if (!this._sonParecidos(l[i].d, l[j].d) || vistos.has(this._claveRepetido(l[i].r.id, l[j].r.id))) continue;
+        unir(l[i].r, l[j].r); unir(l[j].r, l[i].r);
+      }
+    }
+    return pares;
+  },
+
+  // Deja cada reporte al lado de sus parecidos para compararlos.
+  _juntarRepetidos(reportes, pares) {
+    const salida = [], puestos = new Set();
+    const poner = r => { if (puestos.has(r)) return; puestos.add(r); salida.push(r); pares.get(r).forEach(poner); };
+    reportes.filter(r => pares.has(r)).forEach(poner);
+    return salida;
+  },
+
+  _htmlRepetido(r, parecidos) {
+    const dato = x => app._esc((this._isoADatetimeLocal(x.fechaLlamada) || '').replace('T', ' ')) + ' · Lo hizo: ' + app._esc(x.operador || x.operadorEmail || 'sin dato');
+    return '<div class="parecido rep-admin"><b>Posible repetido</b><small>Este: ' + dato(r) + '</small>' + parecidos.map(x =>
+      '<div class="rep-par"><b>' + app._esc(x.consecutivo || '(sin consecutivo)') + '</b><small>' + dato(x) + '</small><small>'
+      + app._esc((x.clasificacion || []).join(', ') || 'Sin clasificar') + ' · ' + app._esc([x.direccion, x.barrio].filter(Boolean).join(', ') || 'Sin dirección') + '</small>'
+      + '<div class="rep-botones"><button type="button" data-id="' + app._esc(x.id) + '" onclick="app.verReporteAdmin(this.dataset.id)">Ver ' + app._esc(x.consecutivo || 'el otro') + '</button>'
+      + '<button type="button" data-a="' + app._esc(r.id) + '" data-b="' + app._esc(x.id) + '" onclick="app._descartarRepetido(this.dataset.a, this.dataset.b)">No es repetido</button></div></div>').join('') + '</div>';
+  },
+
+  _pintarAvisoRepetidos(n) {
+    const caja = document.getElementById('avisoRepetidos');
+    if (!caja) return;
+    if (!n) this._soloRepetidos = false;
+    caja.hidden = !n;
+    caja.innerHTML = !n ? '' : '<p>' + n + ' reportes pueden estar repetidos.</p>'
+      + (this._soloRepetidos ? '<small>Compárelos con "Ver" antes de eliminar uno: lo eliminado no se recupera.</small>' : '')
+      + '<button type="button" onclick="app._verRepetidos()">' + (this._soloRepetidos ? 'Ver todos los reportes' : 'Ver solo esos') + '</button>';
+  },
+
+  _verRepetidos() {
+    this._soloRepetidos = !this._soloRepetidos;
+    const f = document.getElementById('filtroAdmin');
+    if (f) f.value = '';
+    this.renderizarListaAdmin();
+    document.getElementById('listaReportesAdmin').scrollTop = 0;
+  },
+
+  async _descartarRepetido(a, b) {
+    const ok = await this.confirmar('No es repetido', 'Se quita la marca entre estos dos reportes en este teléfono. Los reportes no cambian.');
+    if (!ok) return;
+    try { localStorage.setItem('no_repetidos', JSON.stringify(this._noRepetidos().concat(this._claveRepetido(a, b)).slice(-500))); }
+    catch (e) { this.toast('Este teléfono no pudo guardar el cambio', 'error'); return; }
+    this.filtrarAdmin();
+  },
+
   renderizarListaAdmin(filtro = '') {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont || !this._reportesAdmin) return;
     const f = filtro.toLowerCase();
-    const reportes = this._reportesAdmin
+    const pares = this._marcarRepetidos(this._reportesAdmin);
+    this._pintarAvisoRepetidos(pares.size);
+    let reportes = this._reportesAdmin
       .filter(r => !f || (r.consecutivo + ' ' + (r.operadorEmail || '') + ' ' + (r.direccion || '')).toLowerCase().includes(f))
       .sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || ''));
+    if (this._soloRepetidos) reportes = this._juntarRepetidos(reportes, pares);
 
     if (reportes.length === 0) {
       cont.innerHTML = '<div class="empty-state" style="padding:20px;text-align:center;color:#666;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-report" xlink:href="#empty-report" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>No hay reportes</div>';
@@ -5342,6 +5412,7 @@ const app = {
         <div style="font-size:11px;color:#888;margin-top:4px;">
           ${app._esc(r.operadorEmail || '')} · ${app._esc((r.clasificacion || []).join(', ') || 'Sin clasificar')}
         </div>
+        ${pares.has(r) ? this._htmlRepetido(r, pares.get(r)) : ''}
         <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
           <button data-id="${app._esc(r.id)}" onclick="app.verReporteAdmin(this.dataset.id)"
                   style="flex:1;min-width:80px;padding:8px 6px;background:#065f46;color:#fff;border:none;border-radius:4px;font-weight:600;cursor:pointer;font-size:12px;">
