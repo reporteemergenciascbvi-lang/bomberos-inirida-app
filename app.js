@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.78';
+const APP_VERSION = '6.79';
 const APP_VERSION_NOTAS = [
+  'v6.79: Corregido: los botones de la app vuelven a responder.',
   'v6.78: Refuerzo de seguridad interno (subidas de fotos y protección del navegador). No cambia nada visible.',
   'v6.77: Nuevos tipos: Quema prohibida, Quema controlada y Quema de basura o llantas. Al marcar un incendio de vegetación o una quema se abre una guía de 2 o 3 preguntas que le dice cuál marcar y cómo va en el RUE. El área afectada se puede anotar en fanegadas, cuadras, m² u otras unidades y la app la pasa sola a hectáreas.',
   'v6.76: Con señal débil la app abre más rápido con lo que ya tiene guardado y se actualiza sola por detrás. Si algo falla en su teléfono, la app ahora lo avisa sola al administrador para corregirlo.',

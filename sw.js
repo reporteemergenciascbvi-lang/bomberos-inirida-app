@@ -1,4 +1,5 @@
-/* Service Worker v6.78 - CBVI Reportes
+/* Service Worker v6.79 - CBVI Reportes
+   v6.79: la CSP vuelve a permitir los onclick; en v6.78 quedaron bloqueados todos los botones.
    v6.78: validación de MIME en subidas de fotos, CSP sin unsafe-inline y ADMIN_EMAILS fuera del front.
    v6.77: quemas como tipos propios, guía para clasificar fuego en vegetación y área en varias unidades.
    v6.76: con señal débil la app abre con lo guardado (espera la red 4 s una sola vez) y se
@@ -15,7 +16,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-78';
+const CACHE = 'bomberos-inirida-v6-79';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
@@ -33,7 +34,7 @@ let lentaHasta = 0;
 // de unpkg.com y NO se cacheaban: sin señal, la libreria del mapa no existia y
 // la pantalla solo podia mostrar el aviso de "revisa tu conexion".
 const ARCHIVOS = ['./', './index.html', './app.js', './logos.js', './manifest.json',
-  './theme-init.js', './vendor/leaflet/leaflet.js', './vendor/leaflet/leaflet.css'];
+  './vendor/leaflet/leaflet.js', './vendor/leaflet/leaflet.css'];
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
