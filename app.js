@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.86';
+const APP_VERSION = '6.87';
 const APP_VERSION_NOTAS = [
+  'v6.87: Mapas con foto satelital reciente, nombres de vías y vista de sitios. Actividades: se guardan solas como borrador, muestran cuánto duran y avisan si algo falta o ya se registró. EDAN: marca el punto en el mapa y revisa que las cifras cuadren. Sanciones: muestra cuántas horas quedan antes de registrar.',
   'v6.86: Víctimas: el total ya no se escribe, se cuenta solo con las personas que agregue. Recursos: un solo botón; si elige Personal solo pide los nombres de quienes llegaron por su cuenta. Posibles repetidos: estar cerca ya no basta, pesan más la hora, el relato y la persona afectada, y al comparar se ven las fotos de los dos.',
   'v6.85: Al enviar, una ventana dice si el reporte sigue subiendo, si ya se recibió o si quedó guardado sin señal, para no hacerlo dos veces. Daños va en tarjetas: se abre solo lo que aplica. El personal que llegó por su cuenta ya no se pide como vehículo. Los posibles repetidos se comparan por parejas y se ve en qué coinciden.',
   'v6.84: Posibles reportes repetidos marcados en la lista del administrador, también los que ya estaban guardados. Un botón muestra solo esos, juntos para compararlos, y otro quita la marca cuando no son el mismo incidente.',
@@ -1646,10 +1647,10 @@ const app = {
   _actividadTieneDatos() {
     if ((this._actPersonal || []).length || (this._actRecursos || []).length) return true;
     const f = this._actFotos || {};
-    if (f.inicio || f.medio || f.fin) return true;
+    if (f.inicio || f.medio || f.fin || f.f4 || f.f5 || f.f6 || this._atencionesParaEnviar().length) return true;
     const desc = document.getElementById('actDescripcion');
     const nov = document.getElementById('actNovedades');
-    return !!((desc && desc.value.trim()) || (nov && nov.value.trim()));
+    return !!((desc && desc.value.trim()) || (nov && nov.value.trim()) || ['actTipo', 'actLugar', 'actHoraInicio'].some(id => (document.getElementById(id) || {}).value));
   },
 
   async _confirmarSalidaSiSucio() {
@@ -1657,6 +1658,10 @@ const app = {
     if (this.pantallaActual === 'pantallaEDANForm') { await this._edanSalir(); return true; }
     const g = this._hayCambiosSinGuardar();
     if (!g) return true;
+    if (this.pantallaActual === 'pantallaActividades' && await this._actGuardarBorrador()) {
+      this.toast('La actividad quedó como borrador en este teléfono. Todavía no se ha registrado.', 'info');
+      return true;
+    }
     return await this.confirmar(g.titulo, g.mensaje);
   },
 
@@ -2332,18 +2337,82 @@ const app = {
     this._programarAutoguardado();
   },
 
+  // ==================== MAPAS: CAPAS COMPARTIDAS ====================
+  _MAPA_CAPAS: { satelite: 'Satélite', calles: 'Calles', sitios: 'Sitios' },
+
+  /* Foto satelital de Esri. Donde no hay foto tan de cerca (en Guainía llega al acercamiento 17) usa la del
+     nivel anterior ampliada, en vez del cartel gris; en las ciudades llega hasta 19. */
+  _capaFoto() {
+    if (!this._ClaseFoto) this._ClaseFoto = L.GridLayer.extend({
+      createTile(c, listo) {
+        const caja = document.createElement('div'), img = new Image(), lado = this.getTileSize().x;
+        let sube = 0;
+        caja.style.overflow = 'hidden';
+        img.alt = '';
+        const pedir = () => {
+          const k = Math.pow(2, sube);
+          img.style.cssText = 'position:absolute;max-width:none;width:' + lado * k + 'px;height:' + lado * k + 'px;left:' + -(c.x % k) * lado + 'px;top:' + -(c.y % k) * lado + 'px';
+          img.src = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + (c.z - sube) + '/' + Math.floor(c.y / k) + '/' + Math.floor(c.x / k) + '?blankTile=false';
+        };
+        img.onload = () => listo(null, caja);
+        img.onerror = () => { if (navigator.onLine && sube < 3 && c.z - sube > 1) { sube++; pedir(); } else listo(new Error('sin foto'), caja); };
+        caja.appendChild(img);
+        pedir();
+        return caja;
+      }
+    });
+    return new this._ClaseFoto({ maxZoom: 19, attribution: 'Foto © Esri, Vantor' });
+  },
+
+  _capaMapa(cual) {
+    if (cual === 'calles') return L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' });
+    if (cual === 'sitios') return L.tileLayer('https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png', { maxZoom: 19, subdomains: 'ab', attribution: '© OpenStreetMap, estilo HOT, OSM France' });
+    const nombres = (capa, max) => L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/' + capa + '/MapServer/tile/{z}/{y}/{x}', { maxZoom: max, maxNativeZoom: 16 });
+    return L.layerGroup([this._capaFoto(), nombres('World_Boundaries_and_Places', 13), nombres('World_Transportation', 18)]);
+  },
+
+  /* Un solo selector de capas para todos los mapas. Recuerda la última elegida en este teléfono. */
+  _ponerCapas(mapa, alFallar) {
+    let actual = null;
+    const leer = () => { try { return localStorage.getItem('mapa_capa'); } catch (e) { return ''; } };
+    const caja = L.DomUtil.create('div', 'capas-mapa');
+    caja.setAttribute('role', 'group');
+    caja.setAttribute('aria-label', 'Tipo de mapa');
+    const poner = cual => {
+      if (actual) mapa.removeLayer(actual);
+      actual = this._capaMapa(cual).addTo(mapa);
+      if (alFallar) (actual.getLayers ? actual.getLayers()[0] : actual).on('tileerror', alFallar);
+      caja.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.capa === cual)));
+    };
+    Object.keys(this._MAPA_CAPAS).forEach(k => {
+      const b = L.DomUtil.create('button', '', caja);
+      b.type = 'button'; b.dataset.capa = k; b.textContent = this._MAPA_CAPAS[k];
+      b.onclick = () => { poner(k); try { localStorage.setItem('mapa_capa', k); } catch (e) {} };
+    });
+    L.DomEvent.disableClickPropagation(caja);
+    const control = L.control({ position: 'topright' });
+    control.onAdd = () => caja;
+    control.addTo(mapa);
+    L.control.scale({ imperial: false, position: 'bottomleft' }).addTo(mapa);
+    poner(this._MAPA_CAPAS[leer()] ? leer() : 'satelite');
+  },
+
   // ==================== MARCAR EL LUGAR EN EL MAPA ====================
   /* El pin está fijo en el centro y se mueve el mapa: con guantes o pantalla pequeña es más fácil que
      acertarle a un punto. */
-  _abrirMapaPin() {
+  /* Sin opciones marca el lugar del incidente. o = { guia, nombre, inicio: [lat, lng], usar(lat, lng) } sirve para otros lugares. */
+  _abrirMapaPin(o) {
     if (this._mapaPin) return;
     if (typeof L === 'undefined') { this.toast('El mapa no cargó. Use el GPS o escriba las coordenadas.', 'error'); return; }
+    const g = o ? null : this._gpsDelFormulario();
+    o = o || { guia: 'Mueva el mapa hasta que la <b>punta del pin rojo</b> quede en el lugar del incidente.', nombre: 'Marcar el lugar en el mapa',
+      inicio: g && [g.lat, g.lng], usar: (lat, lng) => this._ponerUbicacionMapa(lat, lng) };
     const modal = document.createElement('div');
     modal.className = 'cbvi-modal-js mapa-pin';
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
-    modal.setAttribute('aria-label', 'Marcar el lugar en el mapa');
-    modal.innerHTML = '<div class="mapa-pin-caja"><p class="mapa-pin-guia">Mueva el mapa hasta que la <b>punta del pin rojo</b> quede en el lugar del incidente.</p>'
+    modal.setAttribute('aria-label', o.nombre);
+    modal.innerHTML = '<div class="mapa-pin-caja"><p class="mapa-pin-guia">' + o.guia + '</p>'
       + '<div class="mapa-pin-lienzo"><div class="mapa-pin-mapa"></div>'
       + '<svg class="mapa-pin-marca" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 24S3.5 14.6 3.5 8.5a8.5 8.5 0 0 1 17 0C20.5 14.6 12 24 12 24z" fill="#c1121f" stroke="#fff" stroke-width="1.2"/><circle cx="12" cy="8.5" r="3" fill="#fff"/></svg></div>'
       + '<p class="mapa-pin-aviso" role="status" hidden></p>'
@@ -2351,19 +2420,14 @@ const app = {
       + '<div class="mapa-pin-botones"><button type="button" class="btn btn-secundario" onclick="app._cerrarMapaPin()">Cancelar</button>'
       + '<button type="button" class="btn btn-primary" onclick="app._usarMapaPin()">Usar este punto</button></div></div>';
     document.body.appendChild(modal);
-    const g = this._gpsDelFormulario(), est = this._estacionCoord();
-    const inicio = g ? [g.lat, g.lng] : (est || MAPA_INICIO.centro);
-    const mapa = L.map(modal.querySelector('.mapa-pin-mapa')).setView(inicio, g ? 17 : (est ? 15 : MAPA_INICIO.zoom));
-    const calles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' });
-    const satelite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, maxNativeZoom: 17, attribution: 'Imágenes © Esri' });
-    calles.addTo(mapa);
-    L.control.layers({ 'Calles': calles, 'Satélite': satelite }, null, { position: 'topright', collapsed: false }).addTo(mapa);
-    calles.on('tileerror', () => this._avisoMapaPin('El mapa no se puede cargar sin internet. Use el GPS si está en el lugar.'));
+    const est = this._estacionCoord();
+    const mapa = L.map(modal.querySelector('.mapa-pin-mapa')).setView(o.inicio || est || MAPA_INICIO.centro, o.inicio ? 17 : (est ? 15 : MAPA_INICIO.zoom));
+    this._ponerCapas(mapa, () => this._avisoMapaPin(navigator.onLine ? 'Parte del mapa no cargó. Muévalo un poco o toque otro tipo de mapa.' : 'Sin internet el mapa no se ve. Use el GPS si está en el lugar.'));
     mapa.on('click', e => mapa.panTo(e.latlng));
-    this._mapaPin = { modal, mapa };
+    this._mapaPin = { modal, mapa, usar: o.usar };
     setTimeout(() => { if (this._mapaPin) mapa.invalidateSize(); }, 60);
     if (!navigator.onLine) this._avisoMapaPin('Sin internet el mapa no se ve. Use el GPS si está en el lugar, o márquelo cuando tenga señal.');
-    if (!g && !est) this._mapaPinMiUbicacion();
+    if (!o.inicio && !est) this._mapaPinMiUbicacion();
   },
 
   _avisoMapaPin(texto) {
@@ -2376,7 +2440,16 @@ const app = {
   _mapaPinMiUbicacion() {
     if (!navigator.geolocation) { this._avisoMapaPin('Este teléfono no permite usar la ubicación.'); return; }
     navigator.geolocation.getCurrentPosition(
-      pos => { if (this._mapaPin) this._mapaPin.mapa.setView([pos.coords.latitude, pos.coords.longitude], 17); },
+      pos => {
+        const m = this._mapaPin;
+        if (!m) return;
+        const yo = [pos.coords.latitude, pos.coords.longitude], prec = Math.round(pos.coords.accuracy || 0);
+        if (m.yo) m.mapa.removeLayer(m.yo);
+        m.yo = L.layerGroup([L.circle(yo, { radius: prec, color: '#1565c0', weight: 1, fillColor: '#42a5f5', fillOpacity: 0.15 }),
+          L.circleMarker(yo, { radius: 7, color: '#fff', weight: 2, fillColor: '#1565c0', fillOpacity: 1 })]).addTo(m.mapa);
+        m.mapa.setView(yo, 17);
+        if (prec > 50) this._avisoMapaPin('Su ubicación puede fallar por unos ' + prec + ' metros. Revise que la punta del pin quede bien.');
+      },
       () => this._avisoMapaPin('No se pudo tomar su ubicación. Mueva el mapa con el dedo.'),
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
   },
@@ -2395,14 +2468,18 @@ const app = {
     if (m.mapa.getZoom() < 14) { this._avisoMapaPin('Acerque más el mapa para que el punto quede bien ubicado.'); return; }
     const c = m.mapa.getCenter().wrap();
     this._cerrarMapaPin();
+    m.usar(c.lat, c.lng);
+  },
+
+  _ponerUbicacionMapa(lat, lng) {
     this._gpsEscribir = false;
     this.modoUbicacion = 'manual';
-    document.getElementById('f_lat_manual').value = c.lat.toFixed(6);
-    document.getElementById('f_lng_manual').value = c.lng.toFixed(6);
+    document.getElementById('f_lat_manual').value = lat.toFixed(6);
+    document.getElementById('f_lng_manual').value = lng.toFixed(6);
     this.actualizarUIGPS();
-    document.getElementById('gpsCoords').textContent = c.lat.toFixed(6) + ', ' + c.lng.toFixed(6) + ' (marcado en el mapa)';
+    document.getElementById('gpsCoords').textContent = lat.toFixed(6) + ', ' + lng.toFixed(6) + ' (marcado en el mapa)';
     this._previewCoordsManual();
-    this.autoCompletarDireccion(c.lat, c.lng);
+    this.autoCompletarDireccion(lat, lng);
     this.actualizarProgreso();
     this._programarAutoguardado();
   },
@@ -4474,25 +4551,63 @@ const app = {
     await this._subirConAviso(r, esEdicion);
   },
 
-  /* Ventana de envío. Antes la app volvía al inicio y subía el reporte por detrás, sin decir si había
-     llegado: con fotos y poca señal parecía que no pasó nada, y lo volvían a hacer con otro id. */
-  async _subirConAviso(r, esEdicion) {
+  /* Ventana de espera. pintar(clase, título, textos, botón) la dibuja; espera() se cumple al tocar el botón. */
+  _cajaEnvio() {
     const modal = document.createElement('div');
     modal.className = 'cbvi-modal-js aviso-envio';
     modal.innerHTML = '<div role="alertdialog" aria-modal="true" aria-live="polite"></div>';
-    const caja = modal.firstChild, nFotos = (r.fotos || []).filter(Boolean).length;
+    const caja = modal.firstChild;
     let tocar;
-    const pintar = (clase, titulo, texto, boton) => {
-      caja.className = clase;
-      caja.innerHTML = (clase === 'subiendo' ? '<div class="ld-despacho-g"><i></i><i></i><i></i></div>' : '') + '<h3>' + this._esc(titulo) + '</h3>'
-        + texto.filter(Boolean).map(t => '<p>' + this._esc(t) + '</p>').join('') + (boton ? '<button type="button" class="btn btn-primary">' + this._esc(boton) + '</button>' : '');
-      const b = caja.querySelector('button');
-      if (b) { b.onclick = () => tocar('toque'); try { b.focus(); } catch (e) {} }
-    };
-    const espera = () => new Promise(res => { tocar = res; });
-    const guardado = 'Quedó guardado en este teléfono y se enviará al volver la señal o al abrir la app. No lo haga otra vez.';
     document.body.appendChild(modal);
     this._avisoEnvio = modal;
+    return {
+      pintar: (clase, titulo, texto, boton) => {
+        caja.className = clase;
+        caja.innerHTML = (clase === 'subiendo' ? '<div class="ld-despacho-g"><i></i><i></i><i></i></div>' : '') + '<h3>' + this._esc(titulo) + '</h3>'
+          + texto.filter(Boolean).map(t => '<p>' + this._esc(t) + '</p>').join('') + (boton ? '<button type="button" class="btn btn-primary">' + this._esc(boton) + '</button>' : '');
+        const b = caja.querySelector('button');
+        if (b) { b.onclick = () => tocar('toque'); try { b.focus(); } catch (e) {} }
+      },
+      espera: () => new Promise(res => { tocar = res; }),
+      cerrar: () => { this._avisoEnvio = null; this._cerrarModalJS(modal); }
+    };
+  },
+
+  /* La misma ventana para lo que no es un reporte (actividades, EDAN, horas de sanción). o.tarea() devuelve
+     { ok, titulo, texto } y puede pedir que no se muestre nada con sinAviso. o.alSeguir deja continuar por
+     detrás si la señal está lenta; solo se ofrece cuando el dato ya está guardado en el teléfono. */
+  async _ventanaEnvio(o) {
+    const { pintar, espera, cerrar } = this._cajaEnvio();
+    try {
+      let salir = espera();
+      pintar('subiendo', o.titulo, ['Espere: no cierre la app ni lo haga otra vez.', o.nota], '');
+      const lento = setTimeout(() => pintar('subiendo', o.titulo, ['Sigue subiendo: la señal está lenta.', 'No lo haga otra vez.'], o.alSeguir ? 'Seguir usando la app' : ''), 10000);
+      const trabajo = o.tarea().catch(e => ({ ok: false, titulo: 'No se pudo guardar', texto: [e.message] }));
+      const r = await Promise.race([trabajo, salir]);
+      clearTimeout(lento);
+      if (r === 'toque') { trabajo.then(o.alSeguir); return { sigue: true }; }
+      if (r.sinAviso) return r;
+      salir = espera();
+      pintar(r.ok ? 'recibido' : 'guardado', r.titulo, r.texto || [], r.ok ? 'Listo' : 'Entendido');
+      await salir;
+      return r;
+    } finally { cerrar(); }
+  },
+
+  /* Petición con límite de tiempo: sin él, con mala señal la ventana podría quedarse minutos sin respuesta. */
+  async _pedir(datos, ms = 120000) {
+    const corte = new AbortController(), reloj = setTimeout(() => corte.abort(), ms);
+    try {
+      const resp = await fetch(URL_BACKEND, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(datos), signal: corte.signal });
+      return await resp.json();
+    } finally { clearTimeout(reloj); }
+  },
+
+  /* Ventana de envío. Antes la app volvía al inicio y subía el reporte por detrás, sin decir si había
+     llegado: con fotos y poca señal parecía que no pasó nada, y lo volvían a hacer con otro id. */
+  async _subirConAviso(r, esEdicion) {
+    const { pintar, espera, cerrar } = this._cajaEnvio(), nFotos = (r.fotos || []).filter(Boolean).length;
+    const guardado = 'Quedó guardado en este teléfono y se enviará al volver la señal o al abrir la app. No lo haga otra vez.';
     try {
       if (!navigator.onLine || !this.config.urlBackend) {
         const fin = espera(); pintar('guardado', 'Sin internet', [guardado], 'Entendido'); await fin; return;
@@ -4515,10 +4630,7 @@ const app = {
       else if (this._rechazoEnvio) pintar('guardado', 'El servidor no lo aceptó', [this._rechazoEnvio, 'Quedó guardado en este teléfono. Avísele al administrador y no lo haga otra vez.'], 'Entendido');
       else pintar('guardado', 'Todavía no se pudo enviar', [guardado], 'Entendido');
       await salir;
-    } finally {
-      this._avisoEnvio = null;
-      this._cerrarModalJS(modal);
-    }
+    } finally { cerrar(); }
   },
 
   async sincronizarReporte(reporte) {
@@ -5476,18 +5588,29 @@ const app = {
 
   /* Misma regla que el aviso del formulario. Ordena por fecha y solo compara lo que cae en 12 horas.
      Devuelve Map(reporte → parecidos). Se calcula en cada pintada: la lista cambia al editar o eliminar. */
-  _marcarRepetidos(reportes) {
+  _marcarRepetidos(reportes, regla = '_sonParecidos') {
     const vistos = new Set(this._noRepetidos());
     const l = reportes.map(r => ({ r: r, d: this._datosParecido(r) })).filter(x => !isNaN(x.d.t)).sort((a, b) => a.d.t - b.d.t);
     const pares = new Map();
     const unir = (a, b) => { if (!pares.has(a)) pares.set(a, []); pares.get(a).push(b); };
     for (let i = 0; i < l.length; i++) {
       for (let j = i + 1; j < l.length && l[j].d.t - l[i].d.t <= 12 * 3600000; j++) {
-        if (!this._sonParecidos(l[i].d, l[j].d) || vistos.has(this._claveRepetido(l[i].r.id, l[j].r.id))) continue;
+        if (!this[regla](l[i].d, l[j].d) || vistos.has(this._claveRepetido(l[i].r.id, l[j].r.id))) continue;
         unir(l[i].r, l[j].r); unir(l[j].r, l[i].r);
       }
     }
     return pares;
+  },
+
+  /* Pura. Segundo nivel, menos seguro: mismo tipo y mismo sitio con menos de 12 horas, sin que el relato ni la
+     persona lo confirmen. Se muestra aparte y solo si el administrador lo pide. */
+  _quizaRepetidos(a, b) {
+    if (!(Math.abs(a.t - b.t) / 3600000 <= 12) || this._sonParecidos(a, b)) return '';
+    if (!a.tipos.some(x => b.tipos.indexOf(x) !== -1)) return '';
+    if (a.afe.length && b.afe.length && !a.afe.some(p => b.afe.indexOf(p) !== -1)) return '';
+    const metros = Math.sqrt(Math.pow((a.lat - b.lat) * 111320, 2) + Math.pow((a.lng - b.lng) * 111320 * Math.cos(a.lat * Math.PI / 180), 2));
+    const donde = a.dir.length >= 5 && a.dir === b.dir ? 'en la misma dirección' : metros <= 300 ? 'a menos de 300 metros' : a.barrio.length >= 3 && a.barrio === b.barrio ? 'en el mismo barrio' : '';
+    return donde && 'son del mismo tipo y ' + donde + ', con menos de 12 horas entre las llamadas';
   },
 
   /* Pura. Qué tienen igual y en qué cambian dos reportes parecidos. */
@@ -5518,7 +5641,7 @@ const app = {
     const mapa = isNaN(metros) ? '' : ' En el mapa están a ' + (metros < 1000 ? metros + ' m.' : (metros / 1000).toFixed(1).replace('.', ',') + ' km.');
     const motivo = mismoAutor && igual('Relato') ? 'Parece el mismo reporte enviado dos veces.'
       : mismoAutor ? 'La misma persona hizo dos reportes parecidos.' : 'Dos personas distintas hicieron reportes parecidos.';
-    return { filas, coinciden, lapso: lapso + mapa, motivo, porque: this._sonParecidos(da, db) };
+    return { filas, coinciden, lapso: lapso + mapa, motivo, porque: this._sonParecidos(da, db) || this._quizaRepetidos(da, db) };
   },
 
   // Cada pareja una sola vez, con el reporte más reciente primero.
@@ -5556,18 +5679,24 @@ const app = {
         + '<button type="button" data-par="' + app._esc(this._claveRepetido(r.id, x.id)) + '" onclick="app._verRepetidos(this.dataset.par)">Comparar los dos</button></div>'; }).join('') + '</div>';
   },
 
-  _pintarAvisoRepetidos(n, parejas) {
+  _pintarAvisoRepetidos(n, parejas, quiza = 0) {
     const caja = document.getElementById('avisoRepetidos');
     if (!caja) return;
-    if (!n) this._soloRepetidos = false;
-    caja.hidden = !n;
-    caja.innerHTML = !n ? '' : '<p>' + n + ' reportes pueden estar repetidos, en ' + parejas + (parejas === 1 ? ' pareja.' : ' parejas.') + '</p>'
-      + (this._soloRepetidos ? '<small>Compare las fotos y el relato. Conserve el más completo: lo eliminado no se recupera.</small>' : '')
-      + '<button type="button" onclick="app._verRepetidos()">' + (this._soloRepetidos ? 'Ver todos los reportes' : 'Comparar las parejas') + '</button>';
+    if (this._soloRepetidos === 'quiza' ? !quiza : !n) this._soloRepetidos = false;
+    const modo = this._soloRepetidos, k = x => x + (x === 1 ? ' pareja' : ' parejas');
+    const boton = (texto, m) => '<button type="button" onclick="app._verRepetidos(\'\', \'' + m + '\')">' + texto + '</button>';
+    caja.hidden = !n && !quiza;
+    caja.className = 'aviso-repetidos' + (n ? '' : ' suave');
+    caja.innerHTML = caja.hidden ? '' : modo === 'quiza'
+      ? '<p>' + k(quiza) + ' por revisar, menos seguras</p><small>Coinciden en el tipo y el lugar, pero ni el relato ni la persona confirman que sea lo mismo. Pueden ser emergencias distintas: compare antes de eliminar.</small>' + boton('Ver todos los reportes', '')
+      : (n ? '<p>' + n + ' reportes pueden estar repetidos, en ' + k(parejas) + '.</p>' : '<p>No hay reportes claramente repetidos.</p>')
+        + (modo ? '<small>Compare las fotos y el relato. Conserve el más completo: lo eliminado no se recupera.</small>' + boton('Ver todos los reportes', '') : '')
+        + (n && !modo ? boton('Comparar las parejas', 'claras') : '')
+        + (quiza && !modo ? '<small class="quiza">Hay ' + k(quiza) + ' menos seguras: mismo tipo y lugar, con menos de 12 horas.</small>' + boton('Revisar las menos seguras', 'quiza') : '');
   },
 
-  _verRepetidos(par) {
-    this._soloRepetidos = par ? true : !this._soloRepetidos;
+  _verRepetidos(par, modo) {
+    this._soloRepetidos = par ? 'claras' : modo !== undefined ? modo || false : (this._soloRepetidos ? false : 'claras');
     const f = document.getElementById('filtroAdmin');
     if (f) f.value = '';
     this.renderizarListaAdmin();
@@ -5642,6 +5771,39 @@ const app = {
     this.filtrarAdmin();
   },
 
+  // ==================== COPIA DE SEGURIDAD (Panel → Estación) ====================
+  async cargarEstadoRespaldo() {
+    const el = document.getElementById('respaldoEstado');
+    if (!el) return;
+    el.innerHTML = '<p>Consultando…</p>';
+    let d;
+    try { d = await this._pedir({ accion: 'estadoRespaldo', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '', pase: this._pase || '' }, 40000); }
+    catch (e) { el.innerHTML = '<p>No se pudo consultar. Revise el internet, cierre esta caja y ábrala otra vez.</p>'; return; }
+    el.innerHTML = d.ok ? this._htmlRespaldo(d, Date.now())
+      : '<p class="mal">' + this._esc(/no reconocida/i.test(d.error || '') ? 'El servidor todavía no tiene esta función: falta publicar la versión nueva de Apps Script.' : d.error || 'Error desconocido') + '</p>';
+  },
+
+  /* Pura. d = respuesta de estadoRespaldo. */
+  _htmlRespaldo(d, ahora) {
+    const horas = d.bien ? (ahora - d.bien) / 3600000 : Infinity, p = (t, mal) => '<p' + (mal ? ' class="mal"' : '') + '>' + this._esc(t) + '</p>';
+    const cuando = d.bien ? new Date(d.bien).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }).replace(/\.$/, '') : '';
+    return p(!d.bien ? 'Todavía no hay ninguna copia.' : 'Última copia: ' + cuando + (horas > 48 ? '. Tiene más de 2 días.' : '.'), horas > 48)
+      + (d.hojas ? p('Se comprobó contra la base: ' + d.hojas + ' hojas y ' + d.filas + ' filas.') : '')
+      + p(d.automatica ? 'La copia automática de cada día está activa.' : 'La copia automática de cada día no se ve activa. Pídale al administrador técnico que la active.', !d.automatica)
+      + (d.error ? p('El último intento falló: ' + d.error, true) : '');
+  },
+
+  async respaldarAhora(btn) {
+    await this._conBloqueo(btn, 'Haciendo la copia…', async () => {
+      if (!(await this._obtenerPwdAdmin('🔐 Contraseña de administrador'))) return;
+      await this._ventanaEnvio({ titulo: 'Haciendo la copia…', nota: 'Puede tardar un minuto.', tarea: async () => {
+        const d = await this._pedir({ accion: 'respaldarAhora', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '', pase: this._pase || '' }, 200000);
+        return d.ok ? { ok: true, titulo: 'Copia lista', texto: ['Se comprobó contra la base: ' + d.hojas + ' hojas y ' + d.filas + ' filas.'] } : { ok: false, titulo: 'No se hizo la copia', texto: [d.error] };
+      } });
+      await this.cargarEstadoRespaldo();
+    });
+  },
+
   renderizarListaAdmin(filtro = '') {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont || !this._reportesAdmin) return;
@@ -5650,11 +5812,11 @@ const app = {
     const reportes = this._reportesAdmin
       .filter(r => !f || (r.consecutivo + ' ' + (r.operadorEmail || '') + ' ' + (r.direccion || '')).toLowerCase().includes(f))
       .sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || ''));
-    const orden = [...pares.keys()].sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || ''));
-    const parejas = this._parejasRepetidas(orden, pares);
-    this._pintarAvisoRepetidos(pares.size, parejas.length);
+    const enParejas = m => this._parejasRepetidas([...m.keys()].sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || '')), m);
+    const parejas = enParejas(pares), quiza = enParejas(this._marcarRepetidos(this._reportesAdmin, '_quizaRepetidos'));
+    this._pintarAvisoRepetidos(pares.size, parejas.length, quiza.length);
     if (this._soloRepetidos) {
-      const van = parejas.filter(p => reportes.includes(p.a) || reportes.includes(p.b));
+      const van = (this._soloRepetidos === 'quiza' ? quiza : parejas).filter(p => reportes.includes(p.a) || reportes.includes(p.b));
       cont.innerHTML = van.map((p, i) => this._htmlPareja(p, i, van.length)).join('') || '<p>Ninguna pareja coincide con la búsqueda.</p>';
       this._cargarFotosParejas();
       return;
@@ -8593,28 +8755,113 @@ ${anexo}`;
   // MÓDULO ACTIVIDADES
   // ═══════════════════════════════════════════════════════════════════════════
 
-  iniciarNuevaActividad() {
+  async iniciarNuevaActividad() {
+    let previa = null;
+    try { previa = await DB.obtenerConfig(this._actClave()); } catch (e) {}
+    if (previa && !(await this._confirmarAsync('<b>Tiene una actividad sin terminar:</b><br><br>' + this._esc([previa.campos.actTipo, previa.campos.actFecha, previa.campos.actDescripcion].filter(Boolean).join(' · ').slice(0, 160) || 'Sin descripción')
+      + '<br><br>Si empieza otra, esa se borra.', 'Seguir con esa', 'Empezar otra'))) previa = null;
+    this.irA('pantallaActividades');
+    this._actLimpiar();
+    if (previa) this._actCargar(previa);
+    const pantalla = document.getElementById('pantallaActividades');
+    if (pantalla.dataset.escucha === '1') return;
+    pantalla.dataset.escucha = '1';
+    ['input', 'change'].forEach(ev => pantalla.addEventListener(ev, () => { this._actPintarDuracion(); this._actTocada(); }));
+  },
+
+  _ACT_CAMPOS: ['actTipo', 'actDescripcion', 'actFecha', 'actLugar', 'actHoraInicio', 'actHoraFin', 'actNovedades'],
+  _ACT_FOTOS: { inicio: 'prevFotoInicio', medio: 'prevFotoMedio', fin: 'prevFotoFin', f4: 'prevFotoF4', f5: 'prevFotoF5', f6: 'prevFotoF6' },
+
+  _actLimpiar() {
     this._actPersonal = [];
     this._actRecursos = [];
     this._actAtenciones = [];
-    this._actIdCliente = null; // v6.42: nueva actividad = nuevo recibo de idempotencia (evita reusar el de un intento anterior)
+    this._actIdCliente = null;   // actividad nueva = recibo de idempotencia nuevo
     this._actFotos = { inicio: null, medio: null, fin: null, f4: null, f5: null, f6: null };
-    this.irA('pantallaActividades');
-    // reset form fields
-    setTimeout(() => {
-      ['actTipo','actDescripcion','actFecha','actLugar','actHoraInicio','actHoraFin','actNovedades',
-       'actRecursoTipo','actRecursoCodigo','actRecursoResponsable'].forEach(id => {
-        const el = document.getElementById(id); if(el) el.value='';
-      });
-      const rv = document.querySelector('input[name="actModalidad"][value="Voluntaria"]'); if (rv) rv.checked = true;
-      this._renderPersonalActividad();
-      this._renderRecursosActividad();   // v6.09: antes nadie pintaba #actRecursosLista
-      this._renderAtenciones();
-      ['prevFotoInicio','prevFotoMedio','prevFotoFin','prevFotoF4','prevFotoF5','prevFotoF6'].forEach(id => {
-        const el = document.getElementById(id);
-        if(el) el.innerHTML = '<span style="font-size:20px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>';
-      });
-    }, 50);
+    this._ACT_CAMPOS.concat('actRecursoTipo', 'actRecursoCodigo', 'actRecursoResponsable', 'actBuscarPersonal', 'actNuevoNombre', 'actNuevoCedula', 'actNuevoTel').forEach(id => {
+      const el = document.getElementById(id); if (el) { el.value = ''; el.classList.remove('cbvi-campo-error'); }
+    });
+    document.getElementById('actFecha').value = this.fechaLocalISO(new Date()).slice(0, 10);
+    ['actSugerencias', 'actRecursoSug', 'actFormNuevo'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
+    const rv = document.querySelector('input[name="actModalidad"][value="Voluntaria"]'); if (rv) rv.checked = true;
+    this._actPintar();
+  },
+
+  _actPintar() {
+    Object.keys(this._ACT_FOTOS).forEach(k => {
+      const el = document.getElementById(this._ACT_FOTOS[k]), f = this._actFotos[k];
+      if (el) el.innerHTML = f ? '<img src="' + this._esc(f) + '" alt="" style="width:100%;height:100%;object-fit:cover;">'
+        : '<span style="font-size:20px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>';
+    });
+    this._renderPersonalActividad();
+    this._renderRecursosActividad();
+    this._renderAtenciones();
+    this._actPintarDuracion();
+  },
+
+  /* Borrador en este teléfono, con fotos: tomar una foto puede hacer que Android cierre la app. */
+  _actTocada() {
+    clearTimeout(this._actTimer);
+    this._actTimer = setTimeout(() => this._actGuardarBorrador(), 800);
+  },
+
+  _actClave() { return 'actividadBorrador:' + ((this.usuario || {}).email || ''); },   // cada cuenta tiene el suyo
+
+  async _actGuardarBorrador() {
+    clearTimeout(this._actTimer);
+    try {
+      if (!this._actividadTieneDatos()) { await DB.guardarConfig(this._actClave(), null); return true; }
+      const campos = {};
+      this._ACT_CAMPOS.forEach(id => { campos[id] = document.getElementById(id).value; });
+      await DB.guardarConfig(this._actClave(), { campos, idCliente: this._actIdCliente,
+        modalidad: (document.querySelector('input[name="actModalidad"]:checked') || {}).value || 'Voluntaria',
+        personal: this._actPersonal, recursos: this._actRecursos, atenciones: this._actAtenciones, fotos: this._actFotos });
+      return true;
+    } catch (e) { console.warn('Borrador de actividad:', e); return false; }
+  },
+
+  _actCargar(b) {
+    this._ACT_CAMPOS.forEach(id => { document.getElementById(id).value = b.campos[id] || ''; });
+    const m = document.querySelector('input[name="actModalidad"][value="' + (b.modalidad === 'Paga' ? 'Paga' : 'Voluntaria') + '"]'); if (m) m.checked = true;
+    this._actPersonal = b.personal || [];
+    this._actRecursos = b.recursos || [];
+    this._actAtenciones = b.atenciones || [];
+    this._actFotos = Object.assign(this._actFotos, b.fotos);
+    this._actIdCliente = b.idCliente || null;
+    this._actPintar();
+  },
+
+  /* Minutos que dura. Si la hora de fin es menor, el turno pasó la medianoche (igual que _calcularHoras en el servidor). */
+  _minutosActividad(inicio, fin) {
+    const min = h => { const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); return x ? x[1] * 60 + +x[2] : NaN; };
+    const d = min(fin) - min(inicio);
+    return isNaN(d) ? 0 : (d + 1440) % 1440;
+  },
+
+  _textoDuracion(m) { return [Math.floor(m / 60) ? Math.floor(m / 60) + ' h' : '', m % 60 ? m % 60 + ' min' : ''].filter(Boolean).join(' '); },
+
+  _actPintarDuracion() {
+    const el = document.getElementById('actDuracion');
+    if (!el) return;
+    const hi = document.getElementById('actHoraInicio').value, hf = document.getElementById('actHoraFin').value, m = this._minutosActividad(hi, hf);
+    el.textContent = !hi ? '' : !hf ? 'Sin hora de fin no se cuentan horas a nadie.' : !m ? 'La hora de inicio y la de fin son iguales.'
+      : 'Dura ' + this._textoDuracion(m) + (hf < hi ? ' y termina al día siguiente.' : '.') + ' Se cuentan a cada persona.';
+  },
+
+  /* Pura. Lo que conviene revisar antes de guardar; no impide guardar. */
+  _avisosActividad(d) {
+    const a = [], m = this._minutosActividad(d.hi, d.hf);
+    if (!d.hf) a.push('No puso la hora de fin: quedará con 0 horas para todas las personas.');
+    else if (!m) a.push('La hora de inicio y la de fin son iguales: quedará con 0 horas.');
+    else if (d.hf < d.hi && d.tipo !== 'Pernotar') a.push('La hora de fin es menor que la de inicio: se contarán ' + this._textoDuracion(m) + ', hasta el día siguiente.');
+    else if (m > 960) a.push('Serían ' + this._textoDuracion(m) + '. Revise las horas.');
+    if (d.fecha > d.hoy) a.push('La fecha todavía no ha llegado.');
+    if (!d.personal.some(p => p.esEncargado)) a.push('No marcó encargado: quedará ' + d.usuario + '.');
+    d.atenciones.forEach((t, i) => {
+      const falta = [!t.tipo && 'el tipo', !t.paciente && 'el nombre', !t.descripcion && 'qué se le hizo'].filter(Boolean);
+      if (falta.length) a.push('A la atención ' + (i + 1) + ' le falta ' + falta.join(', ') + '.');
+    });
+    return a;
   },
 
   _actFotos: { inicio: null, medio: null, fin: null, f4: null, f5: null, f6: null },
@@ -8633,6 +8880,7 @@ ${anexo}`;
     try {
       const dataUrl = await this.comprimirImagen(file, 1280, 0.7);
       this._actFotos[tipo] = dataUrl;
+      this._actTocada();
       if (prev) prev.innerHTML = `<img src="${dataUrl}" style="width:100%;height:100%;object-fit:cover;">`;
     } catch (e) {
       if (prev) prev.innerHTML = '<span style="font-size:11px;color:#c00;">Error</span>';
@@ -8650,6 +8898,7 @@ ${anexo}`;
   agregarAtencion() {
     if (!Array.isArray(this._actAtenciones)) this._actAtenciones = [];
     if (this._actAtenciones.length >= 20) { this.toast('Máximo 20 atenciones por actividad', 'error'); return; }
+    if (this._actAtenciones.length > this._atencionesParaEnviar().length) { this.toast('Llene primero la atención que está vacía', 'error'); return; }
     this._actAtenciones.push({ tipo: '', paciente: '', documento: '', hora: '', descripcion: '', fotos: [] });
     this._renderAtenciones();
   },
@@ -8692,6 +8941,7 @@ ${anexo}`;
   },
 
   _renderAtenciones() {
+    this._actTocada();
     const cont = document.getElementById('actAtencionesLista');
     if (!cont) return;
     const ats = this._actAtenciones || [];
@@ -8773,48 +9023,56 @@ ${anexo}`;
     }
   },
 
+  _mismaPersona(a, b) {
+    const ca = this._cedKey(a.cedula), cb = this._cedKey(b.cedula);
+    return ca && cb ? ca === cb : this._normFuerte(a.nombre) === this._normFuerte(b.nombre);
+  },
+
   seleccionarPersonalActividad(p) {
     document.getElementById('actSugerencias').style.display = 'none';
     document.getElementById('actBuscarPersonal').value = '';
-    // Comparar por cédula si existe, sino por nombre
-    const yaExiste = p.cedula
-      ? this._actPersonal.find(x => x.cedula && x.cedula === p.cedula)
-      : this._actPersonal.find(x => x.nombre.toUpperCase() === (p.nombre||'').toUpperCase());
-    if (yaExiste) { this.toast(p.nombre + ' ya está en la lista', 'error'); return; }
+    if (this._actPersonal.some(x => this._mismaPersona(x, p))) { this.toast(p.nombre + ' ya está en la lista', 'error'); return; }
     this._actPersonal.push(p);
     this._renderPersonalActividad();
-    this.toast(' ' + p.nombre + ' agregado', 'exito');
+    this.toast(p.nombre + ' agregado', 'exito');
   },
 
-  agregarPersonalNuevoActividad() {
-    const nombre = (document.getElementById('actNuevoNombre').value||'').toUpperCase().trim();
-    const cedula = (document.getElementById('actNuevoCedula').value||'').trim();
-    const tel = document.getElementById('actNuevoTel').value||'';
-    const rango = document.getElementById('actNuevoRango').value||'BOMBERO';
-    if (!nombre || !cedula) { this.toast('Nombre y cédula son obligatorios', 'error'); return; }
-    if (this._actPersonal.find(x => x.cedula === cedula)) { this.toast('Ya está en la lista', 'error'); return; }
-    this._actPersonal.push({ nombre, cedula, rango, telefono: tel, email: '', esNuevo: true });
+  /* Antes de crear una persona nueva mira si ya está en la base: escribirla otra vez la duplicaba. */
+  async agregarPersonalNuevoActividad() {
+    const v = id => (document.getElementById(id).value || '').trim();
+    const nombre = v('actNuevoNombre').toUpperCase().replace(/\s+/g, ' '), cedula = v('actNuevoCedula').replace(/[.\s-]/g, '');
+    if (!nombre || !cedula) { this.toast('Nombre y cédula son obligatorios', 'error'); return false; }
+    if (/^\d+$/.test(cedula) && (cedula.length < 5 || cedula.length > 11)) { this.toast('Revise la cédula: debe tener entre 5 y 11 números', 'error'); return false; }
+    const limpiar = () => { ['actNuevoNombre', 'actNuevoCedula', 'actNuevoTel'].forEach(id => { document.getElementById(id).value = ''; }); document.getElementById('actFormNuevo').style.display = 'none'; };
+    const nueva = { nombre, cedula, rango: v('actNuevoRango') || 'BOMBERO', telefono: v('actNuevoTel'), email: '', esNuevo: true };
+    if (this._actPersonal.some(x => this._mismaPersona(x, nueva))) { limpiar(); this.toast(nombre + ' ya está en la lista', 'error'); return true; }
+    const igual = this._nombreDeBase(nombre), parecido = igual || this._sugerirNombres(nombre)[0];
+    if (parecido && (igual || await this._confirmarAsync('En la base de personal ya está <b>' + this._esc(parecido) + '</b>.<br><br>¿Es la misma persona?', 'Sí, es la misma', 'No, es otra'))) {
+      let deBase = null;
+      try { deBase = ((await this._pedir({ accion: 'buscarPersonalCBVI', q: parecido }, 20000)).resultados || []).find(x => this._normFuerte(x.nombre) === this._normFuerte(parecido)); } catch (e) {}
+      limpiar();
+      this.seleccionarPersonalActividad(deBase || { nombre: parecido, cedula, rango: nueva.rango, telefono: nueva.telefono, email: '' });
+      return true;
+    }
+    this._actPersonal.push(nueva);
     this._renderPersonalActividad();
-    document.getElementById('actNuevoNombre').value = '';
-    document.getElementById('actNuevoCedula').value = '';
-    document.getElementById('actNuevoTel').value = '';
-    document.getElementById('actFormNuevo').style.display = 'none';
-    this.toast(' ' + nombre + ' agregado', 'exito');
+    limpiar();
+    this.toast(nombre + ' agregado', 'exito');
+    return true;
   },
 
   _renderPersonalActividad() {
+    this._actTocada();
     const cont = document.getElementById('actPersonalLista');
-    if (!this._actPersonal.length) { cont.innerHTML = '<div class="empty-state empty-compact" style="color:#999;font-size:13px;text-align:center;padding:10px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-personnel" xlink:href="#empty-personnel" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin personal aún</div>'; return; }
-    cont.innerHTML=this._actPersonal.map((p,i)=>{
-      const enc=!!p.esEncargado;
-      return '<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;background:'+(enc?'#fff8e1':'#f8f8f8')+';border-radius:8px;margin-bottom:6px;">'
-        +'<div><strong style="font-size:14px;">'+app._esc(p.nombre||'(sin nombre)')+'</strong>'+(p.esNuevo?' (NUEVO)':'')+(enc?' (ENCARGADO)':'')
-        +'<div style="font-size:12px;color:#666;">CC: '+app._esc(p.cedula||'-')+' | '+app._esc(p.rango||'')+'</div></div>'
-        +'<div style="display:flex;gap:4px;">'
-        +'<button data-i="'+i+'" onclick="app._toggleEncargado(+this.dataset.i)" title="Encargado" style="background:none;border:none;font-size:20px;cursor:pointer;opacity:'+(enc?'1':'0.25')+';">&#11088;</button>'
-        +'<button data-i="'+i+'" onclick="app._quitarPersonalActividad(+this.dataset.i)" style="background:none;border:none;color:#c00;font-size:18px;cursor:pointer;">&#x2715;</button>'
-        +'</div></div>';
-    }).join('');
+    if (!this._actPersonal.length) { cont.innerHTML = '<div class="empty-state empty-compact" style="color:#666;font-size:13px;text-align:center;padding:10px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-personnel" xlink:href="#empty-personnel" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin personal aún</div>'; return; }
+    cont.innerHTML = '<p class="act-cuenta">' + this._actPersonal.length + (this._actPersonal.length === 1 ? ' persona' : ' personas') + '. Marque quién estuvo encargado.</p>'
+      + this._actPersonal.map((p, i) => {
+        const enc = !!p.esEncargado, nombre = app._esc(p.nombre || '(sin nombre)');
+        return '<div class="act-persona"><div><strong>' + nombre + '</strong>' + (p.esNuevo ? ' <small>Persona nueva</small>' : '')
+          + '<small>CC: ' + app._esc(p.cedula || '-') + (p.rango ? ' | ' + app._esc(p.rango) : '') + '</small></div>'
+          + '<button type="button" data-i="' + i + '" aria-pressed="' + enc + '" aria-label="' + nombre + ': encargado" onclick="app._toggleEncargado(+this.dataset.i)">' + (enc ? '★ Encargado' : 'Encargado') + '</button>'
+          + '<button type="button" class="quitar" data-i="' + i + '" aria-label="Quitar a ' + nombre + '" onclick="app._quitarPersonalActividad(+this.dataset.i)">Quitar</button></div>';
+      }).join('');
   },
 
   _toggleEncargado(idx) {
@@ -8871,6 +9129,7 @@ ${anexo}`;
   },
 
   _renderRecursosActividad() {
+    this._actTocada();
     const cont = document.getElementById('actRecursosLista');
     if (!cont) return;
     if (!this._actRecursos.length) { cont.innerHTML = '<div class="empty-state empty-compact" style="color:#999;font-size:13px;text-align:center;padding:10px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-vehicle" xlink:href="#empty-vehicle" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin vehículos aún</div>'; return; }
@@ -8890,31 +9149,64 @@ ${anexo}`;
     this._renderRecursosActividad();
   },
 
+  /* Lo que se escribió y no se agregó con su botón se perdía en silencio. Lo agrega, o dice qué falta. */
+  async _actRecogerSueltos() {
+    const v = id => (document.getElementById(id).value || '').trim();
+    const volver = (id, texto) => { const el = document.getElementById(id); this.toast(texto, 'error'); el.scrollIntoView({ block: 'center' }); el.focus(); return false; };
+    if (v('actRecursoTipo')) { this.agregarRecursoActividad(); if (v('actRecursoTipo')) return false; }
+    else if (v('actRecursoCodigo') || v('actRecursoResponsable')) return volver('actRecursoTipo', 'Escribió datos de un vehículo pero no eligió cuál. Elíjalo o borre lo escrito.');
+    if ((v('actNuevoNombre') || v('actNuevoCedula')) && !(await this.agregarPersonalNuevoActividad())) {
+      document.getElementById('actFormNuevo').style.display = 'block';
+      document.getElementById('actFormNuevo').scrollIntoView({ block: 'center' });
+      return false;
+    }
+    if (v('actBuscarPersonal')) return volver('actBuscarPersonal', 'Escribió "' + v('actBuscarPersonal') + '" pero no lo agregó. Toque el nombre en la lista o bórrelo.');
+    return true;
+  },
+
+  _actEnviar(payload) {
+    const sigue = 'Lo que escribió sigue aquí y quedó como borrador.';
+    return this._ventanaEnvio({ titulo: 'Subiendo la actividad…', nota: 'Con fotos puede tardar.', tarea: async () => {
+      if (!navigator.onLine) return { ok: false, titulo: 'Sin internet', texto: [sigue, 'Toque Registrar cuando tenga señal.'] };
+      let d;
+      try { d = await this._pedir(payload); }
+      catch (e) { return { ok: false, titulo: 'No hubo respuesta', texto: [sigue, 'Toque Registrar otra vez con mejor señal. Si ya había llegado, no se repite.'] }; }
+      if (d.parecida) return { sinAviso: true, parecida: d.parecida };
+      if (!d.ok) return { ok: false, titulo: 'El servidor no la aceptó', texto: [d.error || 'Error desconocido', sigue] };
+      const f = d._diagFotos || {}, perdidas = ['inicio', 'medio', 'fin', 'f4', 'f5', 'f6'].filter(k => f.recibidas && f.recibidas[k] && !(f.subidas || {})[k]).length;
+      return { ok: true, titulo: 'Actividad registrada', texto: [perdidas ? '⚠️ ' + perdidas + (perdidas === 1 ? ' foto no se pudo' : ' fotos no se pudieron') + ' guardar. Avísele al administrador.' : ''] };
+    } });
+  },
+
   async guardarActividad(btn) {
-    // v5.63 (BUG doble click): bloqueo total mientras se envía
     if (this._guardandoActividad) return;
-    const tipo = document.getElementById('actTipo').value;
-    const desc = document.getElementById('actDescripcion').value.trim();
-    const fecha = document.getElementById('actFecha').value;
-    const hi = document.getElementById('actHoraInicio').value;
-    if (!tipo || !desc || !fecha || !hi) { this.toast('Tipo, descripción, fecha y hora inicio son obligatorios', 'error'); return; }
-    if (!this._actPersonal.length) { this.toast('Agrega al menos una persona', 'error'); return; }
     this._guardandoActividad = true;
-    let htmlBtn = '';
-    if (btn) { htmlBtn = btn.innerHTML; btn.disabled = true; btn.style.opacity='0.65'; btn.innerHTML='<span class="ld-despacho"><i></i><i></i><i></i></span> Guardando actividad...'; }
-    this.toast('⏳ Guardando actividad...', 'info');
-    // v5.63: idCliente estable por intento — el backend lo usa para ignorar
-    // envíos repetidos del mismo formulario (anti-duplicado de red).
-    if (!this._actIdCliente) this._actIdCliente = this.uuid();
-    try {
+    try { await this._conBloqueo(btn, 'Guardando actividad...', async () => {
+      const v = id => (document.getElementById(id).value || '').trim();
+      const falta = [['actTipo', 'el tipo'], ['actDescripcion', 'la descripción'], ['actFecha', 'la fecha'], ['actHoraInicio', 'la hora de inicio']].filter(x => !v(x[0]));
+      if (falta.length) {
+        falta.forEach(x => this._marcarCampoFalta(x[0]));
+        document.getElementById(falta[0][0]).scrollIntoView({ block: 'center' });
+        this.toast('Falta ' + falta.map(x => x[1]).join(', '), 'error');
+        return;
+      }
+      if (!(await this._actRecogerSueltos())) return;
+      if (!this._actPersonal.length) { document.getElementById('actBuscarPersonal').scrollIntoView({ block: 'center' }); this.toast('Agregue al menos una persona', 'error'); return; }
+      const avisos = this._avisosActividad({ tipo: v('actTipo'), fecha: v('actFecha'), hoy: this.fechaLocalISO(new Date()).slice(0, 10), hi: v('actHoraInicio'), hf: v('actHoraFin'),
+        personal: this._actPersonal, atenciones: this._atencionesParaEnviar(), usuario: this.usuario.nombreCompleto || this.usuario.nombre || 'usted' });
+      if (avisos.length && !(await this._confirmarAsync('<b>Revise antes de guardar:</b><br><br>' + avisos.map(a => '• ' + this._esc(a)).join('<br>'), 'Guardar así', 'Corregir'))) return;
+      // idCliente estable por intento: el servidor ignora los envíos repetidos del mismo formulario.
+      if (!this._actIdCliente) this._actIdCliente = this.uuid();
+      await this._actGuardarBorrador();
       const payload = {
         accion: 'crearActividad',
         idCliente: this._actIdCliente,
-        tipo, descripcion: desc, fecha,
-        horaInicio: hi,
-        horaFin: document.getElementById('actHoraFin').value,
-        lugar: document.getElementById('actLugar').value,
-        novedades: document.getElementById('actNovedades').value,
+        revisarParecida: true,
+        tipo: v('actTipo'), descripcion: v('actDescripcion'), fecha: v('actFecha'),
+        horaInicio: v('actHoraInicio'),
+        horaFin: v('actHoraFin'),
+        lugar: v('actLugar'),
+        novedades: v('actNovedades'),
         personal: this._actPersonal,
         recursos: this._actRecursos,
         registradoPor: this.usuario.nombre,
@@ -8929,52 +9221,20 @@ ${anexo}`;
         foto5: this._actFotos.f5,
         foto6: this._actFotos.f6
       };
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-      const data = await resp.json();
-      if (!data.ok) throw new Error(data.error || 'Error al guardar');
-      // DIAGNÓSTICO: solo avisar si ALGUNA foto falló (ya no molesta si todo va bien)
-      if (data._diagFotos) {
-        const df = data._diagFotos;
-        console.log('DIAG FOTOS:', df);
-        const claves = ['inicio','medio','fin','f4','f5','f6'];
-        const fallo = claves.some(k => df.recibidas[k] && !df.subidas[k]);
-        if (fallo) {
-          const linea = (k) => 'Foto ' + k + ': recibida=' + (df.recibidas[k]?'SÍ':'NO')
-            + ' | Drive=' + (df.subidas[k]?'SÍ ✅':'NO ❌')
-            + ((df.errores && df.errores[k]) ? (' (' + df.errores[k] + ')') : '');
-          // alert() nativo NO se ve en el APK/WebView → modal propio de la app.
-          this.confirmar('⚠️ Foto no guardada',
-            'Una foto no se subió al servidor.  ·  ' + claves.filter(k => df.recibidas[k]).map(linea).join('  ·  '));
-        }
+      let r = await this._actEnviar(payload);
+      if (r.parecida) {
+        const p = r.parecida;
+        const otra = await this._confirmarAsync('<b>Ya hay una actividad parecida ese día:</b><br><br>' + this._esc([p.tipo, p.horaInicio, p.lugar].filter(Boolean).join(' · ')) + '<br>' + this._esc(p.descripcion)
+          + '<br>La registró ' + this._esc(p.registradoPor || 'otra persona') + '.<br><br>¿La suya es otra distinta?', 'Es otra, guardarla', 'Es la misma');
+        if (!otra) { this.toast('No se guardó otra vez. Si no la necesita, salga y empiece otra.', 'info'); return; }
+        payload.confirmada = true;
+        r = await this._actEnviar(payload);
       }
-      this.toast('✅ Actividad registrada', 'exito');
-      this._actIdCliente = null; // ← próximo registro tendrá su propio id
-      // Reset form
-      this._actPersonal = [];
-      this._actRecursos = [];   // v6.09: faltaba — los vehículos quedaban pegados
-                                // al formulario y se repetían en la actividad siguiente
-      this._actAtenciones = [];
-      this._actFotos = { inicio: null, medio: null, fin: null, f4: null, f5: null, f6: null };
-      ['actTipo','actDescripcion','actFecha','actLugar','actHoraInicio','actHoraFin','actNovedades',
-       'actRecursoTipo','actRecursoCodigo','actRecursoResponsable'].forEach(id => {
-        const el = document.getElementById(id); if(el) el.value = '';
-      });
-      const rv2 = document.querySelector('input[name="actModalidad"][value="Voluntaria"]'); if (rv2) rv2.checked = true;
-      ['prevFotoInicio','prevFotoMedio','prevFotoFin','prevFotoF4','prevFotoF5','prevFotoF6'].forEach(id => {
-        const el = document.getElementById(id); if(el) el.innerHTML = '<span style="font-size:20px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>';
-      });
-      this._renderPersonalActividad();
-      this._renderRecursosActividad();
-      this._renderAtenciones();
-      setTimeout(() => this.irA('pantallaListaActividades'), 1000);
-    } catch(e) { this.toast('Error: ' + e.message, 'error'); }
-    finally {
-      this._guardandoActividad = false;
-      if (btn) { btn.disabled = false; btn.style.opacity=''; btn.innerHTML = htmlBtn; }
-    }
+      if (!r.ok) return;
+      this._actLimpiar();
+      this._actGuardarBorrador();
+      this.irA('pantallaListaActividades');
+    }); } finally { this._guardandoActividad = false; }
   },
 
   async cargarListaActividades() {
@@ -9746,11 +10006,13 @@ ${anexo}`;
         + '<div style="font-size:13px;color:#666;margin-bottom:16px;">' + this._esc(nombre || 'Unidad')
         + (pend > 0 ? ' — <strong style="color:#c00;">' + pend + 'h pendientes</strong>' : '') + '</div>'
         + '<label style="display:block;font-size:13px;font-weight:600;color:#444;margin-bottom:5px;">Horas a descontar</label>'
-        + '<input id="_csHoras" type="number" min="1" ' + (pend > 0 ? 'max="' + pend + '"' : '')
-        + ' inputmode="numeric" placeholder="Ej: 4" style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:16px;margin-bottom:14px;">'
+        + '<div style="display:flex;gap:8px;"><input id="_csHoras" type="number" min="1" ' + (pend > 0 ? 'max="' + pend + '"' : '')
+        + ' inputmode="numeric" placeholder="Ej: 4" style="flex:1;min-width:0;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:16px;">'
+        + (pend > 0 ? '<button id="_csTodas" type="button" style="min-height:44px;padding:8px 12px;border:1.5px solid #1e6b38;border-radius:8px;background:#fff;color:#1e6b38;font-size:15px;font-weight:700;cursor:pointer;">Todas (' + pend + ' h)</button>' : '') + '</div>'
+        + '<div id="_csQueda" role="status" style="min-height:22px;margin:6px 0 10px;font-size:15px;font-weight:700;color:#1a1a1a;"></div>'
         + '<label style="display:block;font-size:13px;font-weight:600;color:#444;margin-bottom:5px;">Actividad que realizó <span style="color:#c00;">*</span></label>'
         + '<textarea id="_csAct" rows="3" maxlength="300" placeholder="Ej: Aseo y mantenimiento de la máquina 01, apoyo logístico en simulacro..." style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:15px;resize:vertical;margin-bottom:4px;"></textarea>'
-        + '<div style="font-size:11px;color:#999;margin-bottom:14px;">Queda como constancia permanente de en qué cumplió la sanción.</div>'
+        + '<div style="font-size:13px;color:#555;margin-bottom:14px;">Queda como constancia permanente de en qué cumplió la sanción.</div>'
         + '<div style="display:flex;gap:10px;">'
         + '<button id="_csCancel" style="flex:1;padding:12px;background:#f5f5f5;color:#333;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:14px;">Cancelar</button>'
         + '<button id="_csOk" style="flex:1;padding:12px;background:#1e8449;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:14px;">Registrar</button>'
@@ -9758,6 +10020,10 @@ ${anexo}`;
       document.body.appendChild(modal);
       const inpH = modal.querySelector('#_csHoras');
       const inpA = modal.querySelector('#_csAct');
+      const queda = () => { const h = Number(inpH.value) || 0; modal.querySelector('#_csQueda').textContent = !h || !pend ? '' : h > pend ? 'Son más de las ' + pend + ' h que debe.' : h === pend ? 'Queda sin horas pendientes.' : 'Le quedarán ' + (pend - h) + ' h.'; };
+      inpH.oninput = queda;
+      const todas = modal.querySelector('#_csTodas');
+      if (todas) todas.onclick = () => { inpH.value = pend; queda(); inpA.focus(); };
       setTimeout(() => { try { inpH.focus(); } catch (e) {} }, 50);
       const fin = (val) => { try { app._cerrarModalJS(modal); } catch (e) {} resolve(val); };
       modal.querySelector('#_csCancel').onclick = () => fin(null);
@@ -9774,13 +10040,12 @@ ${anexo}`;
 
   async cumplirSancion(btn, cedula, nombre, horasPendientes) {
     // v5.70 FIX + v5.71 IDEMPOTENCIA + v5.90 CONSTANCIA:
-    //  (1) Descontar horas exige contraseña admin; se pide DENTRO de _conBloqueo
-    //      (un doble-toque no abre dos modales ni descuenta dos veces).
+    //  (1) Los datos y la firma se piden DENTRO de _conBloqueo (un doble-toque
+    //      no abre dos modales ni descuenta dos veces).
     //  (2) idCliente = "recibo" único. Si la red falla tras descontar y reintentas
     //      el MISMO descuento, va el mismo recibo → el servidor NO resta de nuevo.
     //      Se genera recibo nuevo solo si cambian los datos o tras un éxito.
-    //  (3) v5.90: se pide la actividad realizada ANTES de la contraseña (si el
-    //      admin cancela el formulario, ni siquiera se le molesta con la clave).
+    //  (3) v5.90: se pide la actividad realizada ANTES de la firma.
     await this._conBloqueo(btn, 'Guardando...', async () => {
       const datos = await this._pedirCumplimientoSancion(nombre, horasPendientes);
       if (!datos) return; // canceló → no se hace nada
@@ -9797,18 +10062,26 @@ ${anexo}`;
         reg = { id: 'cs_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8), horas: horas, actividad: actividad };
         this._idCumplir[cedula] = reg;
       }
-      try {
-        const resp = await fetch(URL_BACKEND, {
-          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ accion: 'cumplirSancion', cedula, horas, actividad,
-            idCliente: reg.id, adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' })
-        });
-        const data = await resp.json();
-        if (!data.ok) throw new Error(data.error);
-        delete this._idCumplir[cedula]; // éxito → el próximo descuento usa recibo nuevo
-        this.toast('✅ ' + data.mensaje, 'exito');
-        setTimeout(() => this.cargarPantallaDeudores(), 1000);
-      } catch(e) { this.toast('Error: ' + e.message, 'error'); } // error → conserva el recibo para reintento seguro
+      const enviar = confirmado => this._ventanaEnvio({ titulo: 'Registrando las horas…', tarea: async () => {
+        let d;
+        try {
+          d = await this._pedir({ accion: 'cumplirSancion', cedula, horas, actividad, revisarRepetido: true, confirmado,
+            idCliente: reg.id, adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' });
+        } catch (e) { return { ok: false, titulo: 'No hubo respuesta', texto: ['Repita el registro con las mismas horas y la misma actividad: si ya había llegado, no se descuenta dos veces.'] }; }
+        if (d.repetido) return { sinAviso: true, repetido: d.repetido };
+        return d.ok ? { ok: true, titulo: 'Horas registradas', texto: [nombre, d.mensaje] } : { ok: false, titulo: 'No se registraron', texto: [d.error] };
+      } });
+      let r = await enviar(false);
+      if (r.repetido) {
+        const p = r.repetido;
+        const otra = await this._confirmarAsync('<b>A ' + this._esc(nombre || 'esta persona') + ' ya le registraron ' + this._esc(p.horas) + ' h hace ' + this._esc(p.hace) + ':</b><br><br>' + this._esc(p.actividad || 'Sin detalle')
+          + '<br><br>¿Estas ' + horas + ' h son aparte?', 'Sí, son aparte', 'No, es lo mismo');
+        if (!otra) { delete this._idCumplir[cedula]; this.toast('No se descontó nada más', 'info'); return; }
+        r = await enviar(true);
+      }
+      if (!r.ok) return; // error → conserva el recibo para reintento seguro
+      delete this._idCumplir[cedula]; // éxito → el próximo descuento usa recibo nuevo
+      this.cargarPantallaDeudores();
     });
   },
 
@@ -9863,7 +10136,7 @@ ${anexo}`;
         return '<div style="background:#fff;border-radius:12px;margin-bottom:10px;overflow:hidden;border-left:4px solid #c00;">'
           + '<div data-uid="'+uid+'" data-ced="'+app._esc(s.cedula||'')+'" data-nom="'+app._esc(s.nombre||'')+'" data-hp="'+app._esc(String(s.horasPendientes||''))+'" onclick="app._toggleDeudorAccordion(this.dataset.uid,this.dataset.ced,this.dataset.nom,this.dataset.hp)" style="padding:12px 14px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;">'
           + '<div><strong>'+app._esc(s.nombre||'')+'</strong>'+badge(s)+'<div style="font-size:12px;color:#666;margin-top:2px;">CC: '+app._esc(s.cedula||'-')+'</div></div>'
-          + '<div style="text-align:right;"><div style="color:#c00;font-weight:700;">'+s.horasPendientes+'h</div><div style="font-size:11px;color:#999;"><span class="cbvi-caret" id="'+uid+'_car"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m5 9 7 7 7-7"/></svg></span> ver domingos</div></div>'
+          + '<div style="text-align:right;"><div style="color:#c00;font-weight:700;">'+s.horasPendientes+'h</div><div style="font-size:13px;color:#555;"><span class="cbvi-caret" id="'+uid+'_car"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m5 9 7 7 7-7"/></svg></span> ver y registrar horas</div></div>'
           + '</div>'
           + '<div id="'+uid+'_det" style="display:none;padding:0 14px 14px;border-top:1px solid #f5f5f5;"></div>'
           + '</div>';
@@ -10985,8 +11258,11 @@ ${anexo}`;
       const data = await resp.json();
       if (!data.ok) { estado.textContent = 'Error: ' + (data.error||'desconocido'); return; }
       const reportes = data.reportes || [];
+      const sinUbic = data.sinUbicacion || [];
+      // Un signo menos olvidado mandaba el pin a otro continente.
+      reportes.forEach(r => { const c = this._corregirCoords(Number(r.lat), Number(r.lng)); r.lat = c[0]; r.lng = c[1]; });
       if (!reportes.length) {
-        estado.textContent = '📭 Sin emergencias con coordenadas GPS registradas todavía.';
+        estado.textContent = 'Todavía no hay emergencias con ubicación' + (sinUbic.length ? ': ' + sinUbic.length + ' reportes no la tienen.' : '.');
         return;
       }
       estado.style.display = 'none';
@@ -11004,19 +11280,19 @@ ${anexo}`;
         const anios = new Set();
         reportes.forEach(r => { const a = String(r.fecha||'').substring(0,4); if (/^\d{4}$/.test(a)) anios.add(a); });
         const MESES = ['','Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
-        const estiloSel = 'padding:6px 8px;border:1px solid #ddd;border-radius:8px;font-size:12px;background:#fff;';
-        const estiloTog = 'padding:6px 10px;border:1px solid #b9c6d0;border-radius:8px;background:#eef0f2;color:#1a5276;font-size:12px;font-weight:700;cursor:pointer;';
-        const estiloChip = 'padding:5px 9px;border:1px solid #cfd6dc;border-radius:12px;background:#fff;font-size:11px;cursor:pointer;';
+        const estiloSel = 'min-height:44px;padding:8px 10px;border:1px solid #8a949c;border-radius:8px;font-size:15px;background:#fff;color:#1a1a1a;';
+        const estiloTog = 'min-height:44px;padding:8px 14px;border:1.5px solid #1a5276;border-radius:8px;background:#fff;color:#1a5276;font-size:15px;font-weight:700;cursor:pointer;';
+        const estiloChip = 'min-height:44px;padding:8px 14px;border:1px solid #8a949c;border-radius:8px;background:#fff;color:#1a1a1a;font-size:14px;cursor:pointer;';
         // v6.25: barra compacta; lo demás vive en menús que se despliegan (/) para no
         // saturar la pantalla — antes eran ~6 botones + 16 chips siempre a la vista.
         filtros.innerHTML =
           '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
-          + '<span id="mapaContador" style="font-size:12px;color:#555;font-weight:700;margin-right:2px;"></span>'
+          + '<span id="mapaContador" style="font-size:14px;color:#3d4850;font-weight:700;margin-right:2px;"></span>'
           + '<button id="mapaBtnHerr" onclick="app._mapaTogglePanel(\'herr\')" style="'+estiloTog+'"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg> Herramientas ▾</button>'
           + '<button id="mapaBtnTipos" onclick="app._mapaTogglePanel(\'tipos\')" style="'+estiloTog+'"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 4h8l10 10-7 7L4 11z"/><circle cx="8" cy="8" r="1"/></svg> Tipos ▾</button>'
           + '</div>'
           + '<div id="mapaPanelHerr" style="display:none;margin-top:6px;background:#f7f9fa;border:1px solid #e6eaed;border-radius:10px;padding:9px;">'
-          +   '<div style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#7a8891;font-weight:700;margin-bottom:5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> Fechas</div>'
+          +   '<div style="font-size:14px;color:#3d4850;font-weight:700;margin-bottom:5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> Fechas</div>'
           +   '<div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">'
           +     '<select id="mapaFiltroAnio" onchange="app._mapaSelectFecha()" style="'+estiloSel+'">'
           +       '<option value="">Todos los años</option>'
@@ -11031,40 +11307,29 @@ ${anexo}`;
           +     '<button onclick="app._mapaFechaRapida(\'anio\')" style="'+estiloChip+'">Este año</button>'
           +     '<button onclick="app._mapaFechaRapida(\'todo\')" style="'+estiloChip+'">Todo</button>'
           +   '</div>'
-          +   '<div style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#7a8891;font-weight:700;margin-bottom:5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="m15 9-2 4-4 2 2-4z"/></svg> Acciones</div>'
+          +   '<div style="font-size:14px;color:#3d4850;font-weight:700;margin-bottom:5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="m15 9-2 4-4 2 2-4z"/></svg> Acciones</div>'
           +   '<div style="display:flex;gap:5px;flex-wrap:wrap;">'
-          +     '<button onclick="app._centrarMapaTodos()" style="padding:6px 10px;border:none;border-radius:8px;background:#1a7a5e;color:#fff;font-size:12px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg> Ver todas</button>'
-          +     '<button onclick="app._mapaMiUbicacion()" style="padding:6px 10px;border:none;border-radius:8px;background:#1565c0;color:#fff;font-size:12px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0z"/><circle cx="12" cy="10" r="2.5"/></svg> Mi ubicación</button>'
-          +     '<button id="mapaBtnFullscreen" onclick="app._toggleMapaFullscreen()" style="padding:6px 10px;border:none;border-radius:8px;background:#1a5276;color:#fff;font-size:12px;font-weight:700;cursor:pointer;">⛶ Pantalla completa</button>'
+          +     '<button onclick="app._centrarMapaTodos()" style="min-height:44px;padding:8px 14px;border:none;border-radius:8px;background:#1a7a5e;color:#fff;font-size:14px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg> Ver todas</button>'
+          +     '<button onclick="app._mapaMiUbicacion()" style="min-height:44px;padding:8px 14px;border:none;border-radius:8px;background:#1565c0;color:#fff;font-size:14px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0z"/><circle cx="12" cy="10" r="2.5"/></svg> Mi ubicación</button>'
+          +     '<button id="mapaBtnFullscreen" onclick="app._toggleMapaFullscreen()" style="min-height:44px;padding:8px 14px;border:none;border-radius:8px;background:#1a5276;color:#fff;font-size:14px;font-weight:700;cursor:pointer;">⛶ Pantalla completa</button>'
           +   '</div>'
-          +   '<div style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#7a8891;font-weight:700;margin:9px 0 5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 7h11v10H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7 4h4M9 4v3"/></svg> Estación</div>'
+          +   '<div style="font-size:14px;color:#3d4850;font-weight:700;margin:9px 0 5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 7h11v10H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7 4h4M9 4v3"/></svg> Estación</div>'
           +   '<div style="display:flex;gap:5px;flex-wrap:wrap;">'
           +     (estCoord
                   ? '<button onclick="app._mapaFijarEstacion()" style="'+estiloChip+'"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 7h11v10H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7 4h4M9 4v3"/></svg> Cambiar</button><button onclick="app._mapaQuitarEstacion()" style="'+estiloChip+'">Quitar</button>'
-                  : '<button onclick="app._mapaFijarEstacion()" style="'+estiloChip+'"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 7h11v10H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7 4h4M9 4v3"/></svg> Fijar estación (mi ubicación)</button>')
+                  : '<button onclick="app._mapaFijarEstacion()" style="'+estiloChip+'"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 7h11v10H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7 4h4M9 4v3"/></svg> Fijar estación</button>')
           +   '</div>'
-          +   '<div style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#7a8891;font-weight:700;margin:9px 0 5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 2 2 7 7 3-7 2-2 8-2-8-7-2 7-3z"/></svg> Vistas</div>'
+          +   '<div style="font-size:14px;color:#3d4850;font-weight:700;margin:9px 0 5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 2 2 7 7 3-7 2-2 8-2-8-7-2 7-3z"/></svg> Vistas</div>'
           +   '<div style="display:flex;gap:5px;flex-wrap:wrap;">'
           +     '<button id="mapaBtnCalor" onclick="app._mapaToggleCalor()" style="'+estiloChip+'"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M13 2c2 5-2 6 1 9 1-2 3-3 4-4 2 3 3 6 1 10-3 6-12 5-14 0-2-5 2-9 5-12 0 4 1 5 3 6 2-3 0-5 0-9z"/></svg> Mapa de calor</button>'
           +   '</div>'
-          + '</div>';
+          + '</div>'
+          + (sinUbic.length ? '<details class="mapa-sin"><summary>' + sinUbic.length + (sinUbic.length === 1 ? ' reporte no tiene' : ' reportes no tienen') + ' ubicación y no salen aquí</summary><p>' + app._esc(sinUbic.join(', ')) + '</p><p>Para que salgan, ábralos con Editar y ponga la ubicación.</p></details>' : '');
       }
 
       if (this._leafletMapa) { this._leafletMapa.remove(); this._leafletMapa = null; this._mapaCapaPines = null; }
       this._leafletMapa = L.map(cont).setView([reportes[0].lat, reportes[0].lng], 12);
-      // v6.23: dos capas base con selector arriba a la derecha. El satélite (Esri)
-      // ayuda en zona rural/ríos donde el callejero (OSM) no marca calles.
-      const capaCalles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19, attribution: '© OpenStreetMap'
-      });
-      const capaSatelite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-        // Esri no tiene imagen más allá del z17 en zonas remotas (verificado en Inírida:
-        // z18+ devuelve un tile gris "no data available"). maxNativeZoom hace que Leaflet
-        // ESTIRE la imagen del z17 al acercar más (borrosa pero visible) en vez del cartel.
-        maxZoom: 19, maxNativeZoom: 17, attribution: 'Imágenes © Esri'
-      });
-      capaCalles.addTo(this._leafletMapa);
-      L.control.layers({ '🗺️ Calles': capaCalles, '🛰️ Satélite': capaSatelite }, null, { position: 'topright', collapsed: false }).addTo(this._leafletMapa);
+      this._ponerCapas(this._leafletMapa);
 
       // v6.28: los pines viven en un GRUPO DE CLUSTER — se agrupan cuando se amontonan
       // (círculo con el número) y se abren al acercar. Si la librería no cargó, cae al
@@ -11088,13 +11353,13 @@ ${anexo}`;
         // v5.82 (I5/I10): dirección, clasificación y consecutivo pasan por
         // _esc() y el id del reporte viaja en data-id (antes iba concatenado
         // dentro del onclick y sin escapar).
-        const popupHtml = '<div style="font-size:13px;min-width:190px;">'
+        const popupHtml = '<div style="font-size:14px;line-height:1.45;min-width:200px;">'
           + '<div style="font-weight:700;color:'+regla.color+';">'+this._pictoSvg([regla.tipo])+' ' + app._esc(String(r.consecutivo || r.id)) + '</div>'
           + '<div style="margin-top:4px;"><b>Fecha:</b> ' + app._esc(f.substring(0,10) || '-') + '</div>'
           + '<div><b>Dirección:</b> ' + app._esc(r.direccion || '-') + '</div>'
           + (estCoord && r.lat && r.lng ? '<div><b><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 7h11v10H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7 4h4M9 4v3"/></svg> A la estación:</b> ~' + this._distanciaKm(estCoord[0], estCoord[1], r.lat, r.lng).toFixed(1) + ' km</div>' : '')
           + '<div><b>Clasificación:</b> ' + app._esc(clas) + '</div>'
-          + '<button data-id="' + String(r.id||'').replace(/"/g,'&quot;') + '" onclick="app._verReporteDesdeMapa(this.dataset.id)" style="margin-top:8px;background:#d81f27;color:#fff;border:none;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px;width:100%;">Ver reporte completo</button>'
+          + '<button data-id="' + String(r.id||'').replace(/"/g,'&quot;') + '" onclick="app._verReporteDesdeMapa(this.dataset.id)" style="margin-top:8px;background:#d81f27;color:#fff;border:none;border-radius:8px;min-height:44px;padding:8px 10px;cursor:pointer;font-size:15px;font-weight:700;width:100%;">Ver reporte completo</button>'
           + '</div>';
         const marker = L.marker([r.lat, r.lng], { icon: this._iconoMapa(regla) }).bindPopup(popupHtml);
         // v6.28: NO se agrega al mapa acá; _aplicarFiltroMapa lo mete en la capa de pines
@@ -11134,20 +11399,17 @@ ${anexo}`;
     // v6.23: botonera de acciones rápidas. Antes, para ver un SOLO tipo había que
     // apagar todos los demás uno por uno. Ahora "Todos"/"Ninguno" y "solo" por chip.
     const botonera = '<div style="display:flex;gap:6px;margin-bottom:6px;">'
-      + '<button onclick="app._mapaMostrarTodos()" style="flex:1;padding:5px 8px;border:1px solid #1a7a5e;background:#1a7a5e;color:#fff;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m5 12 4 4L19 6"/></svg> Todos</button>'
-      + '<button onclick="app._mapaOcultarTodos()" style="flex:1;padding:5px 8px;border:1px solid #bbb;background:#fff;color:#555;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg> Ninguno</button>'
+      + '<button onclick="app._mapaMostrarTodos()" style="flex:1;min-height:44px;padding:8px;border:1px solid #1a7a5e;background:#1a7a5e;color:#fff;border-radius:8px;font-size:14px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m5 12 4 4L19 6"/></svg> Todos</button>'
+      + '<button onclick="app._mapaOcultarTodos()" style="flex:1;min-height:44px;padding:8px;border:1px solid #bbb;background:#fff;color:#555;border-radius:8px;font-size:14px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg> Ninguno</button>'
       + '</div>';
     leyenda.innerHTML = botonera
-      + '<div style="font-size:11px;color:#666;margin:2px 0 4px;">👆 Toca un tipo para ocultar/mostrar · toca <b>solo</b> para ver únicamente ese:</div>'
+      + '<div style="font-size:14px;color:#3d4850;margin:4px 0 6px;">Toque un tipo para ocultarlo o mostrarlo. <b>Solo</b> deja únicamente ese.</div>'
       + reglas.map(r => {
         const off = this._mapaEtiquetasOff.has(r.etiqueta);
         const e = r.etiqueta.replace(/"/g,'&quot;');
-        return '<span data-e="' + e + '" onclick="app._toggleFiltroMapa(this.dataset.e)" '
-          + 'style="display:inline-flex;align-items:center;gap:4px;background:' + (off ? '#f0f0f0' : '#fff') + ';border-radius:12px;padding:3px 9px;margin:2px;font-size:11px;border:1.5px solid ' + (off ? '#ddd' : r.color) + ';cursor:pointer;' + (off ? 'opacity:.5;' : '') + '">'
-          + '<span style="width:10px;height:10px;border-radius:50%;background:' + r.color + ';display:inline-block;' + (off ? 'opacity:.4;' : '') + '"></span>'
-          + '<span' + (off ? ' style="text-decoration:line-through;"' : '') + '>' + this._pictoSvg([r.tipo]) + ' ' + r.etiqueta + ' (' + (conteo[r.etiqueta] || 0) + ')</span>'
-          + '<span data-e="' + e + '" onclick="event.stopPropagation();app._mapaSoloEtiqueta(this.dataset.e)" title="Ver solo este tipo" style="margin-left:2px;padding:1px 6px;border-radius:8px;background:rgba(0,0,0,.08);font-size:9px;font-weight:700;color:#333;">solo</span>'
-          + '</span>';
+        return '<span class="ley-tipo' + (off ? ' off' : '') + '" style="border-color:' + (off ? '#8a949c' : r.color) + '">'
+          + '<button type="button" data-e="' + e + '" aria-pressed="' + !off + '" onclick="app._toggleFiltroMapa(this.dataset.e)"><i style="background:' + r.color + '"></i>' + this._pictoSvg([r.tipo]) + ' <span>' + r.etiqueta + ' (' + (conteo[r.etiqueta] || 0) + ')</span></button>'
+          + '<button type="button" class="solo" data-e="' + e + '" onclick="app._mapaSoloEtiqueta(this.dataset.e)" aria-label="Ver solo ' + e + '">Solo</button></span>';
       }).join('');
   },
 
@@ -11284,14 +11546,13 @@ ${anexo}`;
     return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   },
   _mapaFijarEstacion() {
-    if (!navigator.geolocation) { this.toast('Tu dispositivo no permite ubicación', 'error'); return; }
-    this.toast('🚒 Parado EN la estación, tomando ubicación…', 'info');
-    navigator.geolocation.getCurrentPosition((pos) => {
-      try { localStorage.setItem(this._EST_KEY, JSON.stringify([pos.coords.latitude, pos.coords.longitude])); } catch (e) {}
-      this.toast('🚒 Estación fijada. Verás la distancia en cada reporte.', 'exito');
-      this.cargarPantallaMapa();   // recarga para pintar el 🚒 y las distancias
-    }, () => { this.toast('No se pudo tomar la ubicación (revisa el permiso)', 'error'); },
-    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+    this._abrirMapaPin({ guia: 'Mueva el mapa hasta que la <b>punta del pin rojo</b> quede en la estación.', nombre: 'Marcar la estación en el mapa', inicio: this._estacionCoord(),
+      usar: (lat, lng) => {
+        try { localStorage.setItem(this._EST_KEY, JSON.stringify([lat, lng])); }
+        catch (e) { this.toast('Este teléfono no pudo guardar la estación', 'error'); return; }
+        this.toast('Estación fijada. Verá la distancia en cada reporte.', 'exito');
+        this.cargarPantallaMapa();
+      } });
   },
   async _mapaQuitarEstacion() {
     if (!await this.confirmar('¿Quitar la ubicación de la estación del mapa?')) return;
@@ -12226,8 +12487,8 @@ ${anexo}`;
     if (!e.tipoEvento) falta.push('tipo de evento');
     if (e.tipoEvento === 'Otro' && !String(e.eventoOtro || '').trim()) falta.push('cuál evento');
     if (!String(e.municipio || '').trim()) falta.push('municipio');
-    // v6.68: filas del censo totalmente vacías no se envían; el orden por familia fija el Nº del formato.
-    e.personas = (e.personas || []).filter(p => p && (String(p.nombres || '').trim() || String(p.apellidos || '').trim() || String(p.numDoc || '').trim()));
+    this._edanLimpiar(e);
+    // v6.68: el orden por familia fija el Nº del formato.
     e.personas.sort((a, b) => (this._edanNumero(a.familia) || 1) - (this._edanNumero(b.familia) || 1));
     if (e.personas.length && !(e.secciones && e.secciones.avisoDatos)) {
       this.toast('Falta marcar que se informó al jefe de hogar sobre el uso de los datos (paso 8).', 'error');
@@ -12241,6 +12502,14 @@ ${anexo}`;
       return;
     }
     await this._conBloqueo(btn, 'Guardando…', async () => {
+      const otro = await this._edanParecido(e);
+      if (otro && !(await this._confirmarAsync('<b>Ya hay un EDAN de ese día y ese evento:</b><br><br>' + this._esc([this._edanTitulo(otro), otro.fecha, otro.sector].filter(Boolean).join(' · '))
+        + (otro.elaboradoPor ? '<br>Lo hizo ' + this._esc(otro.elaboradoPor) + '.' : '') + '<br><br>Cada evento lleva un solo EDAN, que se abre y se actualiza.', 'Es otro evento, guardarlo', 'Es el mismo'))) {
+        this._edanSucio = true;
+        await this._edanGuardarBorrador();
+        this.toast('No se envió. Quedó como borrador: abra el otro EDAN desde la lista.', 'info');
+        return;
+      }
       e.rev = (Number(e.rev) || 0) + 1;
       e.estado = 'pendiente';
       e.actualizadoLocal = new Date().toISOString();
@@ -12249,12 +12518,91 @@ ${anexo}`;
       const copia = JSON.parse(JSON.stringify(e));
       try { await DB.guardarEDAN(copia); }
       catch (err) { this.toast('No se pudo guardar en el teléfono: ' + err.message, 'error'); return; }
-      let enviado = false;
-      if (navigator.onLine) enviado = await this.sincronizarEDAN(copia);
-      this.toast(enviado ? '✅ EDAN enviado al servidor' : 'EDAN guardado en el teléfono. Se enviará solo cuando haya señal.', enviado ? 'exito' : 'info');
+      const guardado = 'Quedó guardado en este teléfono y se enviará solo cuando haya señal. No lo haga otra vez.';
+      const nuevas = (e.fotos || []).filter(f => f.data).length;
+      this._rechazoEDAN = '';
+      await this._ventanaEnvio({ titulo: 'Subiendo el EDAN…', nota: nuevas ? 'Lleva ' + nuevas + (nuevas === 1 ? ' foto' : ' fotos') + ': puede tardar.' : '',
+        alSeguir: r => this.toast(r.ok ? 'EDAN recibido' : 'El EDAN sigue pendiente. Se enviará al volver la señal.', r.ok ? 'exito' : 'error'),
+        tarea: async () => {
+          if (navigator.onLine && await this.sincronizarEDAN(copia)) return { ok: true, titulo: 'EDAN recibido', texto: [this._edanTitulo(e)] };
+          if (this._rechazoEDAN) return { ok: false, titulo: 'El servidor no lo aceptó', texto: [this._rechazoEDAN, 'Quedó guardado en este teléfono. Avísele al administrador.'] };
+          return { ok: false, titulo: navigator.onLine ? 'Todavía no se pudo enviar' : 'Sin internet', texto: [guardado] };
+        } });
       this._edan = null;
       this._edanVolverALista();
     });
+  },
+
+  /* Quita las filas que se abrieron y nunca se llenaron. */
+  _edanLimpiar(e) {
+    const s = e.secciones || {}, conDatos = x => !!x && Object.keys(x).some(k => typeof x[k] === 'string' ? x[k].trim() : x[k]);
+    ['zonas', 'secundarios', 'salud', 'vias'].forEach(k => { if (Array.isArray(s[k])) s[k] = s[k].filter(conDatos); });
+    e.necesidades = (e.necesidades || []).filter(conDatos);
+    e.personas = (e.personas || []).filter(p => p && (String(p.nombres || '').trim() || String(p.apellidos || '').trim() || String(p.numDoc || '').trim()));
+  },
+
+  /* Otro EDAN del mismo día, evento y sector. Solo se busca al enviar uno nuevo; si algo falla, no detiene el envío. */
+  async _edanParecido(e) {
+    if (Number(e.rev) > 0) return null;
+    let lista = this._edanServidor || [];
+    try { lista = (await DB.listarEDAN()).concat(lista); } catch (x) {}
+    const n = v => this._normFuerte(v || '');
+    return lista.find(x => x && x.id !== e.id && x.fecha === e.fecha && x.tipoEvento === e.tipoEvento && n(x.eventoOtro) === n(e.eventoOtro) && n(x.municipio) === n(e.municipio)
+      && (!n(x.sector) || !n(e.sector) || n(x.sector) === n(e.sector))) || null;
+  },
+
+  _edanLeerGPS(texto) {
+    const p = String(texto || '').split(/[,;]\s*|\s+/).filter(Boolean).map(Number);
+    if (p.length !== 2 || p.some(isNaN)) return null;
+    const c = this._corregirCoords(p[0], p[1]);
+    return Math.abs(c[0]) <= 90 && Math.abs(c[1]) <= 180 ? [c[0], c[1]] : null;
+  },
+
+  _edanSumaZonas(e, k) { return ((e.secciones || {}).zonas || []).reduce((t, z) => t + this._edanNumero(z && z[k]), 0); },
+
+  /* Pura. Lo que falta o no cuadra. No impide guardar. campo + valor = se corrige con un toque. */
+  _edanRevisar(e, hoy) {
+    const n = v => this._edanNumero(v), hay = v => !!String(v || '').trim(), s = e.secciones || {}, lista = [];
+    const a = (paso, t, campo, valor) => lista.push({ paso, t, campo, valor });
+    if (e.fecha && e.fecha > hoy) a(1, 'La fecha del evento todavía no ha llegado.');
+    if (!hay(e.sector) && !hay(e.direccion) && !hay(e.gps)) a(1, 'No dice en qué lugar fue: falta el sector, la dirección o el punto en el mapa.');
+    if (hay(e.gps) && !this._edanLeerGPS(e.gps)) a(1, 'Las coordenadas están mal escritas. Márquelas en el mapa.');
+    if (!hay(e.elaboradoPor)) a(1, 'Falta el nombre de quien lo diligencia.');
+    if (!hay(e.descripcion)) a(2, 'Falta contar qué pasó.');
+    const censo = e.personas || [], familias = new Set(censo.map(p => n(p.familia) || 1)).size;
+    [['personasAfectadas', 'personas', censo.length], ['familiasAfectadas', 'familias', familias]].forEach(([campo, que, enCenso]) => {
+      const zonas = this._edanSumaZonas(e, que), mayor = Math.max(zonas, enCenso);
+      if (mayor > n(e[campo])) a(3, (zonas >= enCenso ? 'Las zonas suman ' : 'En el censo hay ') + mayor + ' ' + que + ' y aquí hay ' + n(e[campo]) + '.', campo, mayor);
+    });
+    if (n(e.familiasAfectadas) > n(e.personasAfectadas)) a(3, 'Hay más familias que personas afectadas.');
+    const victimas = n(e.heridos) + n(e.muertos) + n(e.desaparecidos);
+    if (victimas > n(e.personasAfectadas)) a(3, 'Heridos, muertos y desaparecidos suman ' + victimas + ', más que las personas afectadas.');
+    const viv = this._edanSumaZonas(e, 'viviendas');
+    if (viv && !(n(e.vivUrbAveriadas) + n(e.vivUrbDestruidas) + n(e.vivRurAveriadas) + n(e.vivRurDestruidas))) a(4, 'Las zonas suman ' + viv + ' viviendas y no anotó ninguna averiada ni destruida.');
+    this._EDAN_CAT.servicios.forEach(([k, t]) => { const x = (s.servicios || {})[k]; if (x && x.estado === 'Sin daño' && (n(x.familiasSin) || n(x.personasSin))) a(5, t + ' dice "Sin daño" pero hay gente sin servicio.'); });
+    (e.necesidades || []).forEach(x => {
+      if (hay(x.necesidad) && !n(x.cantidad)) a(7, 'Falta la cantidad de: ' + x.necesidad + '.');
+      if (!hay(x.necesidad) && (hay(x.sector) || n(x.cantidad))) a(7, 'Hay una necesidad sin decir qué se necesita.');
+    });
+    return lista;
+  },
+
+  /* paso = solo los de ese paso (con botón para corregir); sin paso = todos (con botón para ir). */
+  _edanHtmlAvisos(paso) {
+    const l = this._edanRevisar(this._edan, this._edanHoy().fecha).filter(x => !paso || x.paso === paso);
+    if (!l.length) return paso ? '' : '<p class="edan-bien">No se encontraron datos que falten o no cuadren.</p>';
+    return '<section class="edan-avisos"><h3>Revise ' + (l.length === 1 ? 'esto' : 'estas ' + l.length + ' cosas') + '</h3>' + l.map(x => '<div><p>' + this._esc(x.t) + '</p>'
+      + (x.campo ? '<button type="button" data-edan-accion="usarValor" data-ruta="' + x.campo + '" data-valor="' + x.valor + '">Poner ' + x.valor + '</button>'
+        : paso ? '' : '<button type="button" data-edan-accion="paso" data-paso="' + x.paso + '">Ir al paso ' + x.paso + '</button>') + '</div>').join('') + '</section>';
+  },
+
+  /* Botón "Nuevo EDAN": si hay uno empezado y nunca enviado, ofrece seguirlo. */
+  async _edanNuevoOSeguir() {
+    let b = null;
+    try { b = (await DB.listarEDAN()).filter(x => x.estado === 'borrador' && !(Number(x.rev) > 0)).sort((x, y) => String(y.actualizadoLocal).localeCompare(String(x.actualizadoLocal)))[0]; } catch (e) {}
+    if (b && await this._confirmarAsync('<b>Tiene un EDAN sin terminar:</b><br><br>' + this._esc([this._edanTitulo(b), b.fecha, b.sector].filter(Boolean).join(' · '))
+      + '<br><br>Si empieza otro, este sigue en la lista.', 'Seguir con ese', 'Empezar otro')) { this.abrirEDAN(b.id); return; }
+    this.nuevoEDAN();
   },
 
   // ── Envío ──
@@ -12290,7 +12638,8 @@ ${anexo}`;
       let data = null;
       try { data = await resp.json(); } catch (x) { return false; }  // sin confirmación → sigue pendiente
       if (!data || data.ok !== true) {
-        this.toast('El servidor no aceptó el EDAN: ' + ((data && data.error) || 'error desconocido') + '. Queda pendiente.', 'error');
+        this._rechazoEDAN = (data && data.error) || 'error desconocido';
+        if (!this._avisoEnvio) this.toast('El servidor no aceptó el EDAN: ' + this._rechazoEDAN + '. Queda pendiente.', 'error');
         return false;
       }
       // Solo se marca enviado si nadie lo cambió mientras viajaba (mismo rev, sigue pendiente).
@@ -12363,6 +12712,12 @@ ${anexo}`;
   _edanIrPaso(n) {
     if (!this._edan) return;
     n = Math.max(1, Math.min(this._EDAN_PASOS.length, Number(n) || 1));
+    if (n === 2 && !this._edan.secciones.zonas.length) this._edan.secciones.zonas.push(this._EDAN_PLANTILLAS.zonas());
+    if (n === 3) [['personasAfectadas', 'personas'], ['familiasAfectadas', 'familias']].forEach(([campo, que]) => {   // ya se contó por zonas: no se pide otra vez
+      const suma = this._edanSumaZonas(this._edan, que);
+      if (suma && !this._edanNumero(this._edan[campo])) { this._edan[campo] = suma; this._edanTocado(); }
+    });
+    if (n === this._EDAN_PASOS.length) this._edanLimpiar(this._edan);
     this._edanGuardarBorrador();
     this._edanPaso = n;
     this._edanRender();
@@ -12462,6 +12817,12 @@ ${anexo}`;
       this._edanTocado(); this._edanRender();
     } else if (acc === 'gps') {
       this._edanCapturarGPS(b);
+    } else if (acc === 'mapa') {
+      this._abrirMapaPin({ guia: 'Mueva el mapa hasta que la <b>punta del pin rojo</b> quede en el lugar del evento.', nombre: 'Marcar el lugar del evento en el mapa', inicio: this._edanLeerGPS(this._edan.gps),
+        usar: (lat, lng) => { this._edanSet('gps', lat.toFixed(6) + ',' + lng.toFixed(6)); this._edanTocado(); this._edanRender(); } });
+    } else if (acc === 'usarValor') {
+      this._edanSet(ruta, this._edanNumero(b.dataset.valor));
+      this._edanTocado(); this._edanRender();
     } else if (acc === 'copiar') {
       this._edanElegirIncidente();
     } else if (acc === 'paso') {
@@ -12670,6 +13031,7 @@ ${anexo}`;
         + this._eTxt('sector', 'Sector, barrio o vereda', { max: 200, ayuda: 'Escriba sector y un punto de referencia, no solo la vereda.' })
         + this._eTxt('direccion', 'Dirección', { max: 300 }) + this._eTxt('referencia', 'Punto de referencia', { max: 300 })
         + this._eTxt('gps', 'Coordenadas GPS (lat,lng)', { id: 'edan_gps', max: 60, ph: '3.865000,-67.923000' })
+        + '<button type="button" class="edan-btn-agregar" data-edan-accion="mapa">Marcar en el mapa</button>'
         + '<button type="button" class="edan-btn-agregar" data-edan-accion="gps">Capturar GPS</button>'
         + this._eTxt('consecutivoIncidente', 'Consecutivo del incidente (si existe)', { max: 40 }));
       h += card('Quién diligencia', this._eTxt('elaboradoPor', 'Nombre', { max: 120 }) + this._eTxt('cargo', 'Cargo', { max: 120 }) + this._eTxt('entidad', 'Entidad', { max: 160 }));
@@ -12689,6 +13051,7 @@ ${anexo}`;
       h += card('Población afectada', this._eCont('heridos', 'Heridos') + this._eCont('muertos', 'Muertos') + this._eCont('desaparecidos', 'Desaparecidos')
         + this._eCont('familiasAfectadas', 'Familias afectadas') + this._eCont('personasAfectadas', 'Personas afectadas'),
         'Solo datos verificados. Afectado: sufrió daño o pérdida. Damnificado: perdió su vivienda o sus medios de vida.');
+      h = this._edanHtmlAvisos(3) + h;
     } else if (p === 4) {
       h += card('Vivienda urbana', this._eCont('vivUrbAveriadas', 'Averiadas') + this._eCont('vivUrbDestruidas', 'Destruidas'));
       h += card('Vivienda rural', this._eCont('vivRurAveriadas', 'Averiadas') + this._eCont('vivRurDestruidas', 'Destruidas'));
@@ -12735,7 +13098,7 @@ ${anexo}`;
       const lv = evalCount(e.secciones.servicios) + evalCount(e.secciones.telecom) + evalCount(e.secciones.transporte);
       const fila = (t, v, paso) => '<div class="edan-res-fila"><span>' + this._esc(t) + '</span><strong>' + this._esc(v) + '</strong>'
         + '<button type="button" class="edan-quitar" data-edan-accion="paso" data-paso="' + paso + '">Editar</button></div>';
-      h += card('Resumen', fila('Evento', this._edanTitulo(e), 1) + fila('Lugar', [e.municipio, e.sector].filter(Boolean).join(' · ') || '—', 1)
+      h += this._edanHtmlAvisos() + card('Resumen', fila('Evento', this._edanTitulo(e), 1) + fila('Lugar', [e.municipio, e.sector].filter(Boolean).join(' · ') || '—', 1)
         + fila('Zonas afectadas', String((e.secciones.zonas || []).length), 2)
         + fila('Personas afectadas', String(e.personasAfectadas || 0), 3) + fila('Heridos / muertos / desaparecidos', (e.heridos || 0) + ' / ' + (e.muertos || 0) + ' / ' + (e.desaparecidos || 0), 3)
         + fila('Viviendas averiadas / destruidas', ((e.vivUrbAveriadas || 0) + (e.vivRurAveriadas || 0)) + ' / ' + ((e.vivUrbDestruidas || 0) + (e.vivRurDestruidas || 0)), 4)
