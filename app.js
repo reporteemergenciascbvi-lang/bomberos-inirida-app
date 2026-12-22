@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.84';
+const APP_VERSION = '6.85';
 const APP_VERSION_NOTAS = [
+  'v6.85: Al enviar, una ventana dice si el reporte sigue subiendo, si ya se recibió o si quedó guardado sin señal, para no hacerlo dos veces. Daños va en tarjetas: se abre solo lo que aplica. El personal que llegó por su cuenta ya no se pide como vehículo. Los posibles repetidos se comparan por parejas y se ve en qué coinciden.',
   'v6.84: Posibles reportes repetidos marcados en la lista del administrador, también los que ya estaban guardados. Un botón muestra solo esos, juntos para compararlos, y otro quita la marca cuando no son el mismo incidente.',
   'v6.83: Reporte más fácil de llenar. Los tipos de incidente van por grupos y cada uno dice cuándo marcarlo. El lugar se puede marcar moviendo un mapa. Si un nombre no está en la base, la app ofrece los parecidos. Víctimas: los números y la lista se cuadran solos y solo se pide lo que aplica. Si el incidente parece ya reportado, la app avisa antes de enviarlo.',
   'v6.82: Mapeo correcto al RUE. Los tipos Quema prohibida y Quema de basura o llantas ahora apuntan a los dos textos oficiales del catálogo de 48 eventos (sin esto, el RUE los rechazaría como evento inexistente). Nada cambia en los reportes ya guardados.',
@@ -341,11 +342,11 @@ const PASOS_FORM = [
   { id: 'aviso', titulo: '¿Quién avisó?', ayuda: 'Si el aviso fue anónimo, siga al siguiente paso.' },
   { id: 'relato', titulo: '¿Qué reportaron y qué encontraron?', ayuda: 'Puede dictarlo con el micrófono del teclado.' },
   { id: 'fotos', titulo: 'Fotos del incidente', ayuda: 'Hasta 6. Si no tiene, siga.' },
-  { id: 'equipo', titulo: '¿Quiénes atendieron?', ayuda: 'Agregue cada vehículo con su personal y marque con ⭐ a quien dirigió.' },
+  { id: 'equipo', titulo: '¿Quiénes atendieron?', ayuda: 'Agregue cada vehículo con su personal. Si alguien llegó por su cuenta, use el segundo botón. Marque con ⭐ a quien dirigió.' },
   { id: 'acciones', titulo: '¿Qué hizo el cuerpo de bomberos?', ayuda: 'Cuéntelo en orden, paso a paso.' },
   { id: 'aplica', titulo: '¿Qué más hubo?', ayuda: 'Responda Sí o No. Solo verá lo que aplica.' },
   { id: 'victimas', si: 'victimas', titulo: 'Víctimas', ayuda: 'Ponga los números y agregue a cada persona.' },
-  { id: 'danos', si: 'danos', titulo: 'Daños y afectados', ayuda: 'Llene solo lo que hubo. Lo demás queda en cero.' },
+  { id: 'danos', si: 'danos', titulo: 'Daños y afectados', ayuda: 'Toque solo lo que se dañó. Lo que no toque queda en cero.' },
   { id: 'afectado', si: 'afectado', titulo: 'Propietario o responsable', ayuda: 'La persona a cargo del lugar. Pídale que firme.' },
   { id: 'causa', si: 'causa', titulo: '¿Por qué ocurrió?', ayuda: 'Marque la causa y anote lo que la apoya.' },
   { id: 'orgs', si: 'orgs', titulo: '¿Quién más apoyó?', ayuda: 'Agregue cada entidad o persona.' },
@@ -409,7 +410,6 @@ const SUGIERE_SI = {
 };
 /* Con solo estos tipos no hay construcciones ni puentes que contar: esos campos se esconden (nunca si
    ya traen un dato) y quedan a un toque. */
-const TIPOS_SIN_CONSTRUCCION = ['Incendio vehicular', 'Rescate vehicular', 'Rescate acuático', 'Búsqueda y rescate', 'Primeros auxilios', 'Traslado', 'Rescate animal', 'Atención de abejas / avispas'];
 /* El valor guardado no cambia; solo lo que lee la unidad. */
 const TIPOS_VICTIMA = [['Lesionado', 'Herido'], ['Fallecido', 'Fallecido'], ['Desaparecido', 'Desaparecido'], ['Ileso', 'Rescatado ileso']];
 const CONTADOR_VICTIMA = { Lesionado: 'f_heridos', Fallecido: 'f_muertos', Desaparecido: 'f_desaparecidos' };
@@ -1692,6 +1692,10 @@ const app = {
       // encima tapando la app).
       if (this._tourActivo) {
         this._cerrarTour();
+        history.pushState({ pantalla: this.pantallaActual }, '');
+        return;
+      }
+      if (this._avisoEnvio) {   // mientras sube, Atrás no saca de la app
         history.pushState({ pantalla: this.pantallaActual }, '');
         return;
       }
@@ -3035,20 +3039,21 @@ const app = {
         <select data-campo="recurso" onchange="app.cambioTipoRecurso(this)">
           <option value="">-- Seleccione --</option>
           ${app._flotaOpciones()}
-          <option>Personal</option>
+          <option value="Personal">Personal (llegó por su cuenta)</option>
           <option>Otro</option>
         </select>
-        <input type="text" data-campo="recurso_otro" placeholder="Especifique" style="display:none; margin-top: 6px;">
+        <input type="text" data-campo="recurso_otro" placeholder="¿Cuál? Ej.: lancha, moto" style="display:none; margin-top: 6px;">
+        <small class="rec-nota" hidden>Llegaron por sus propios medios, no en un vehículo de la estación.</small>
       </div>
       <div class="campo">
-        <label>Responsable / Maquinista</label>
+        <label data-rotulo>Responsable / Maquinista</label>
         <div class="nombre-con-ci">
-          <input type="text" data-campo="responsable" list="rosterBomberos" placeholder="Nombre del bombero a cargo (escriba inicial)" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
+          <input type="text" data-campo="responsable" list="rosterBomberos" placeholder="Escriba y elija el nombre" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
           <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
         </div>
       </div>
       <div class="campo personal-bloque">
-        <label>Otras unidades en este vehículo (tripulantes)</label>
+        <label data-rotulo>Otros bomberos en este vehículo (tripulantes)</label>
         <div class="personal-lista" data-personal></div>
         <button type="button" class="agregar-personal" onclick="app.agregarBombero(this)">+ Agregar bombero</button>
       </div>
@@ -3086,9 +3091,14 @@ const app = {
   cambioTipoRecurso(select) {
     const fila = select.closest('.fila');
     const otroInput = fila.querySelector('[data-campo="recurso_otro"]');
-    if (select.value === 'Otro') otroInput.style.display = 'block';
-    else otroInput.style.display = 'none';
-    // La lista de tripulantes ahora está siempre visible en cada vehículo.
+    const esOtro = select.value === 'Otro';
+    otroInput.style.display = esOtro ? 'block' : 'none';
+    // Quien llegó por su cuenta no viene en un vehículo: ni maquinista ni tripulantes.
+    const rotulos = select.value === 'Personal'
+      ? ['Bombero', 'Otros bomberos que llegaron por su cuenta']
+      : esOtro ? ['Bombero a cargo', 'Otros bomberos con este recurso'] : ['Responsable / Maquinista', 'Otros bomberos en este vehículo (tripulantes)'];
+    fila.querySelectorAll('[data-rotulo]').forEach((l, i) => { l.textContent = rotulos[i]; });
+    fila.querySelector('.rec-nota').hidden = select.value !== 'Personal';
   },
 
   agregarBombero(btn) {
@@ -3100,7 +3110,7 @@ const app = {
     const item = document.createElement('div');
     item.className = 'item-personal';
     item.innerHTML = `
-      <input type="text" list="rosterBomberos" placeholder="Nombre del tripulante (escriba inicial)" value="${app._esc(String(nombre || ''))}" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
+      <input type="text" list="rosterBomberos" placeholder="Escriba y elija el nombre" value="${app._esc(String(nombre || ''))}" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
       <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
       <button type="button" class="quitar-personal" onclick="this.parentElement.remove(); app.recalcularPersonal();"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
     `;
@@ -3795,7 +3805,6 @@ const app = {
       this._pasosId = r.id;
       this._pasosResp = Object.assign({}, g.resp);
       this._pasosSug = Object.assign({}, g.sug);
-      this._verMasDanos = false;
       this._paso = g.paso || 'tipo';
       this._pasoVolver = false;
     }
@@ -3827,6 +3836,7 @@ const app = {
     } else {
       f.classList.remove('paso-final');
       f.querySelectorAll('.paso-no').forEach(e => e.classList.remove('paso-no'));
+      this._danosPintar(true);
       this.redibujarFirmasGuardadas();
       this.actualizarProgreso();
     }
@@ -3849,21 +3859,25 @@ const app = {
     this._pasosPintarPreguntas();
   },
 
-  /* En Daños, con un tipo que no toca construcciones, viviendas y puentes quedan a un toque. */
-  _pasosCamposDanos() {
-    const tipos = [...document.querySelectorAll('[data-grupo="clasificacion"]:checked')].map(c => c.value);
-    const sobra = tipos.length > 0 && tipos.every(t => TIPOS_SIN_CONSTRUCCION.includes(t));
-    let escondidos = 0;
-    ['f_viv_destruidas', 'f_viv_averiadas', 'f_puentes', 'f_areas_afectadas'].forEach(id => {
-      const el = document.getElementById(id), lleno = el.type === 'number' ? +el.value > 0 : !!el.value.trim();
-      const esconder = sobra && !lleno && !this._verMasDanos;
-      el.closest('.campo').classList.toggle('paso-no', esconder);
-      if (esconder) escondidos++;
+  /* Daños: cada tarjeta dice lo que ya tiene anotado. Con `abrir` deja abiertas solo las que traen datos. */
+  _danosPintar(abrir) {
+    document.querySelectorAll('#danosGrupos details').forEach(d => {
+      const datos = [...d.querySelectorAll('[data-corto]')].map(el => {
+        if (el.tagName === 'TEXTAREA') return el.value.trim() ? el.dataset.corto : '';
+        return +el.value > 0 ? el.dataset.corto + ': ' + (el.id === 'f_perdida' ? '$ ' : '') + this._fmtCO(+el.value) : '';
+      }).filter(Boolean);
+      d.querySelector('.dano-cuenta').textContent = datos.join(' · ');
+      d.classList.toggle('con-datos', datos.length > 0);
+      if (abrir) d.open = datos.length > 0;
     });
-    document.getElementById('btnMasDanos').hidden = !escondidos;
   },
 
-  _pasosMasDanos() { this._verMasDanos = true; this._pasosCamposDanos(); },
+  _sumar(btn, n) {
+    const el = btn.parentElement.querySelector('input');
+    el.value = Math.max(0, (+el.value || 0) + n);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    this._programarAutoguardado();
+  },
 
   _ponerAhora(id) {
     const el = document.getElementById(id);
@@ -3877,6 +3891,7 @@ const app = {
     const lista = this._pasosLista();
     const paso = lista.find(p => p.id === id) || lista.find(p => p.id === 'aplica');
     this._paso = paso.id;
+    this._pasoDesde = Date.now();
     const f = document.getElementById('pantallaForm');
     f.querySelectorAll('[data-paso]').forEach(e => e.classList.toggle('paso-no', e.dataset.paso !== paso.id));
     f.querySelectorAll('.seccion-form:not([data-paso])').forEach(s =>
@@ -3884,8 +3899,8 @@ const app = {
     // Hectáreas solo aplica a fuego en vegetación (allí se pide en el primer paso). Si ya trae un valor, se muestra.
     const ha = document.getElementById('f_hectareas');
     const conArea = [...f.querySelectorAll('[data-grupo="clasificacion"]:checked')].some(c => TIPOS_CON_AREA.includes(c.value));
-    ha.closest('.campo').classList.toggle('paso-no', !conArea && !(+ha.value > 0));
-    if (paso.id === 'danos') this._pasosCamposDanos();
+    ha.closest('details').classList.toggle('paso-no', !conArea && !(+ha.value > 0));
+    if (paso.id === 'danos') this._danosPintar(true);
     document.getElementById('toast').classList.remove('visible');   // el aviso era del paso anterior
     f.classList.remove('ver-ayuda');
     f.classList.toggle('paso-final', paso.id === 'revisar');
@@ -3935,6 +3950,7 @@ const app = {
   },
 
   async _pasosSiguiente(btn) {
+    if (Date.now() - (this._pasoDesde || 0) < 300) return;   // doble toque: no saltarse un paso
     const id = this._paso;
     let destino = '';
     await this._conBloqueo(btn, 'Siguiente', async () => {
@@ -4295,6 +4311,8 @@ const app = {
   async enviarReporte(btn) {
     // v5.63 (BUG doble click): si ya está enviando, ignorar toques extra
     if (this._enviandoReporte) return;
+    // "Siguiente" y "Enviar" ocupan el mismo lugar: el segundo toque de un doble toque no puede enviar.
+    if (this._pasosActivo && Date.now() - (this._pasoDesde || 0) < 600) return;
     const r = this.leerFormulario();
     // Un reporte ya numerado puede ser anterior a que el barrio fuera obligatorio: no se le exige al editar.
     const sinBarrio = !r.barrio.trim() && !r.consecutivo;
@@ -4367,17 +4385,60 @@ const app = {
     await DB.guardarReporte(r);
 
     if (navigator.vibrate) navigator.vibrate([50, 50, 50]);
-    this.toast(esEdicion ? 'Cambios guardados. Sincronizando...' : 'Reporte guardado. Sincronizando...', 'exito');
     this.irA('pantallaHome');
-
-    if (navigator.onLine && this.config.urlBackend) {
-      this.sincronizarReporte(r);
-    }
 
     // Limpiar bandera de edición después de enviar
     this._esEdicionReporteExistente = false;
     this._idReporteEditandoBombero = null;
     this._consecutivoOriginalBombero = '';
+    await this._subirConAviso(r, esEdicion);
+  },
+
+  /* Ventana de envío. Antes la app volvía al inicio y subía el reporte por detrás, sin decir si había
+     llegado: con fotos y poca señal parecía que no pasó nada, y lo volvían a hacer con otro id. */
+  async _subirConAviso(r, esEdicion) {
+    const modal = document.createElement('div');
+    modal.className = 'cbvi-modal-js aviso-envio';
+    modal.innerHTML = '<div role="alertdialog" aria-modal="true" aria-live="polite"></div>';
+    const caja = modal.firstChild, nFotos = (r.fotos || []).filter(Boolean).length;
+    let tocar;
+    const pintar = (clase, titulo, texto, boton) => {
+      caja.className = clase;
+      caja.innerHTML = (clase === 'subiendo' ? '<div class="ld-despacho-g"><i></i><i></i><i></i></div>' : '') + '<h3>' + this._esc(titulo) + '</h3>'
+        + texto.filter(Boolean).map(t => '<p>' + this._esc(t) + '</p>').join('') + (boton ? '<button type="button" class="btn btn-primary">' + this._esc(boton) + '</button>' : '');
+      const b = caja.querySelector('button');
+      if (b) { b.onclick = () => tocar('toque'); try { b.focus(); } catch (e) {} }
+    };
+    const espera = () => new Promise(res => { tocar = res; });
+    const guardado = 'Quedó guardado en este teléfono y se enviará al volver la señal o al abrir la app. No lo haga otra vez.';
+    document.body.appendChild(modal);
+    this._avisoEnvio = modal;
+    try {
+      if (!navigator.onLine || !this.config.urlBackend) {
+        const fin = espera(); pintar('guardado', 'Sin internet', [guardado], 'Entendido'); await fin; return;
+      }
+      this._rechazoEnvio = ''; this._parecidoEnvio = '';
+      const titulo = esEdicion ? 'Subiendo los cambios…' : 'Subiendo el reporte…', calma = 'Espere: no cierre la app ni lo haga otra vez.';
+      const fotos = nFotos ? 'Lleva ' + nFotos + (nFotos === 1 ? ' foto' : ' fotos') + ': puede tardar.' : '';
+      let salir = espera();
+      pintar('subiendo', titulo, [calma, fotos], '');
+      const lento = setTimeout(() => pintar('subiendo', titulo, ['Sigue subiendo. La señal está lenta, pero el reporte ya quedó guardado en este teléfono.', 'No lo haga otra vez.'], 'Seguir usando la app'), 10000);
+      const subida = this.sincronizarReporte(r);
+      const res = await Promise.race([subida, salir]);
+      clearTimeout(lento);
+      if (res === 'toque') {   // sigue por detrás; se avisa cómo terminó
+        subida.then(ok => this.toast(ok ? 'Reporte recibido' + (r.consecutivo ? ': ' + r.consecutivo : '') : 'El reporte sigue pendiente. Se enviará al volver la señal.', ok ? 'exito' : 'error'));
+        return;
+      }
+      salir = espera();
+      if (res) pintar('recibido', esEdicion ? 'Cambios recibidos' : 'Reporte recibido', [r.consecutivo ? 'Quedó con el número ' + r.consecutivo + '.' : '', this._parecidoEnvio ? 'Se parece al ' + this._parecidoEnvio + '. Si es el mismo incidente, avísele al administrador.' : ''], 'Listo');
+      else if (this._rechazoEnvio) pintar('guardado', 'El servidor no lo aceptó', [this._rechazoEnvio, 'Quedó guardado en este teléfono. Avísele al administrador y no lo haga otra vez.'], 'Entendido');
+      else pintar('guardado', 'Todavía no se pudo enviar', [guardado], 'Entendido');
+      await salir;
+    } finally {
+      this._avisoEnvio = null;
+      this._cerrarModalJS(modal);
+    }
   },
 
   async sincronizarReporte(reporte) {
@@ -4411,11 +4472,13 @@ const app = {
         const data = await resp.json();
         if (!data || data.ok !== true) {
           console.warn('Servidor rechazó el reporte:', data && data.error);
-          this.toast('El servidor no aceptó el reporte: ' + ((data && data.error) || 'error desconocido') + '. Queda pendiente y se reintentará.', 'error');
+          this._rechazoEnvio = String((data && data.error) || 'Error desconocido');
+          if (!this._avisoEnvio) this.toast('El servidor no aceptó el reporte: ' + ((data && data.error) || 'error desconocido') + '. Queda pendiente y se reintentará.', 'error');
           return false;
         }
         if (data.consecutivo) consecutivoServidor = data.consecutivo;
-        if (data.parecidoA) this.toast('⚠️ El reporte llegó, pero se parece al ' + data.parecidoA + '. Si es el mismo incidente, avísele al administrador.', 'error');
+        this._parecidoEnvio = data.parecidoA || '';
+        if (data.parecidoA && !this._avisoEnvio) this.toast('⚠️ El reporte llegó, pero se parece al ' + data.parecidoA + '. Si es el mismo incidente, avísele al administrador.', 'error');
         // v5.96: si Drive rechazó alguna foto (muy pesada, permisos de carpeta),
         // antes fallaba EN SILENCIO y el reporte quedaba sin esa foto para
         // siempre. Ahora se avisa a la unidad en el momento del envío.
@@ -5346,43 +5409,89 @@ const app = {
     return pares;
   },
 
-  // Deja cada reporte al lado de sus parecidos para compararlos.
-  _juntarRepetidos(reportes, pares) {
-    const salida = [], puestos = new Set();
-    const poner = r => { if (puestos.has(r)) return; puestos.add(r); salida.push(r); pares.get(r).forEach(poner); };
-    reportes.filter(r => pares.has(r)).forEach(poner);
+  /* Pura. Qué tienen igual y en qué cambian dos reportes parecidos. */
+  _compararReportes(a, b) {
+    const da = this._datosParecido(a), db = this._datosParecido(b), limpio = s => this._normFuerte(s).replace(/[^A-Z0-9]/g, '');
+    const hora = v => (this._isoADatetimeLocal(v) || '').replace('T', ' ');
+    const min = Math.round(Math.abs(da.t - db.t) / 60000);
+    const metros = Math.round(Math.sqrt(Math.pow((da.lat - db.lat) * 111320, 2) + Math.pow((da.lng - db.lng) * 111320 * Math.cos(da.lat * Math.PI / 180), 2)));
+    const autor = x => String(x.operadorEmail || x.operador || '').trim().toLowerCase();
+    const mismoAutor = !!autor(a) && autor(a) === autor(b);
+    const victimas = x => (+x.muertos || 0) + ' fallecidos, ' + (+x.heridos || 0) + ' heridos, ' + (+x.desaparecidos || 0) + ' desaparecidos';
+    const corto = s => { const t = String(s || '').trim(); return t.length > 160 ? t.slice(0, 160) + '…' : t; };
+    const filas = [
+      ['Hora de la llamada', hora(a.fechaLlamada), hora(b.fechaLlamada)],
+      ['Cuándo se llenó', hora(a.fechaCreacion), hora(b.fechaCreacion)],
+      ['Quién lo hizo', a.operador || a.operadorEmail, b.operador || b.operadorEmail, mismoAutor],
+      ['Tipo', (a.clasificacion || []).join(', '), (b.clasificacion || []).join(', ')],
+      ['Dirección', a.direccion, b.direccion], ['Barrio', a.barrio, b.barrio],
+      ['Relato', corto(a.narrativa), corto(b.narrativa), !!limpio(a.narrativa) && limpio(a.narrativa) === limpio(b.narrativa)],
+      ['Víctimas', victimas(a), victimas(b)]
+    ].map(f => ({ n: f[0], a: String(f[1] || ''), b: String(f[2] || ''), igual: f[3] !== undefined ? f[3] : !!limpio(f[1]) && limpio(f[1]) === limpio(f[2]) }));
+    const igual = n => filas.find(f => f.n === n).igual;
+    const comunes = da.tipos.filter(t => db.tipos.includes(t));
+    const coinciden = [comunes.length ? 'tipo (' + comunes.join(', ') + ')' : '', igual('Dirección') ? 'dirección' : '', igual('Barrio') ? 'barrio' : '',
+      metros <= 300 ? 'lugar en el mapa (a ' + metros + ' m)' : '', igual('Relato') ? 'relato' : '', mismoAutor ? 'quién lo hizo' : ''].filter(Boolean);
+    const lapso = min < 1 ? 'Misma hora de llamada.' : min < 60 ? min + ' min de diferencia en la llamada.' : (min / 60).toFixed(1).replace('.', ',').replace(',0', '') + ' h de diferencia en la llamada.';
+    const motivo = mismoAutor && igual('Relato') ? 'Parece el mismo reporte enviado dos veces.'
+      : mismoAutor ? 'La misma persona hizo dos reportes parecidos.' : 'Dos personas distintas hicieron reportes parecidos.';
+    return { filas, coinciden, lapso, motivo };
+  },
+
+  // Cada pareja una sola vez, con el reporte más reciente primero.
+  _parejasRepetidas(reportes, pares) {
+    const salida = [], vistas = new Set();
+    reportes.forEach(a => (pares.get(a) || []).forEach(b => {
+      const k = this._claveRepetido(a.id, b.id);
+      if (vistas.has(k)) return;
+      vistas.add(k); salida.push({ k, a, b });
+    }));
     return salida;
   },
 
-  _htmlRepetido(r, parecidos) {
-    const dato = x => app._esc((this._isoADatetimeLocal(x.fechaLlamada) || '').replace('T', ' ')) + ' · Lo hizo: ' + app._esc(x.operador || x.operadorEmail || 'sin dato');
-    return '<div class="parecido rep-admin"><b>Posible repetido</b><small>Este: ' + dato(r) + '</small>' + parecidos.map(x =>
-      '<div class="rep-par"><b>' + app._esc(x.consecutivo || '(sin consecutivo)') + '</b><small>' + dato(x) + '</small><small>'
-      + app._esc((x.clasificacion || []).join(', ') || 'Sin clasificar') + ' · ' + app._esc([x.direccion, x.barrio].filter(Boolean).join(', ') || 'Sin dirección') + '</small>'
-      + '<div class="rep-botones"><button type="button" data-id="' + app._esc(x.id) + '" onclick="app.verReporteAdmin(this.dataset.id)">Ver ' + app._esc(x.consecutivo || 'el otro') + '</button>'
-      + '<button type="button" data-a="' + app._esc(r.id) + '" data-b="' + app._esc(x.id) + '" onclick="app._descartarRepetido(this.dataset.a, this.dataset.b)">No es repetido</button></div></div>').join('') + '</div>';
+  _htmlPareja(p, i, total) {
+    const e = v => app._esc(v || 'Sin dato'), c = this._compararReportes(p.a, p.b), num = x => x.consecutivo || '(sin consecutivo)';
+    const botones = x => '<div><button type="button" data-id="' + app._esc(x.id) + '" aria-label="Ver ' + app._esc(num(x)) + '" onclick="app.verReporteAdmin(this.dataset.id)">Ver</button>'
+      + '<button type="button" class="borrar" data-id="' + app._esc(x.id) + '" data-consec="' + app._esc(x.consecutivo || '') + '" aria-label="Eliminar ' + app._esc(num(x)) + '" onclick="app.eliminarReporteAdmin(this.dataset.id, this.dataset.consec)">Eliminar</button></div>';
+    return '<section class="rep-pareja" data-par="' + app._esc(p.k) + '"><h4>Pareja ' + (i + 1) + ' de ' + total + '</h4><p><b>' + app._esc(c.motivo) + '</b></p>'
+      + '<p>Coinciden en: ' + app._esc(c.coinciden.join(', ') || 'la hora') + '. ' + app._esc(c.lapso) + '</p>'
+      + '<div class="rep-dos rep-num"><b>' + app._esc(num(p.a)) + '</b><b>' + app._esc(num(p.b)) + '</b></div>'
+      + c.filas.map(f => '<div class="rep-fila' + (f.igual ? ' igual' : '') + '"><small>' + app._esc(f.n) + (f.igual ? ': igual' : '') + '</small>'
+        + (f.igual ? '<span>' + e(f.a) + '</span>' : '<div class="rep-dos"><span>' + e(f.a) + '</span><span>' + e(f.b) + '</span></div>') + '</div>').join('')
+      + '<div class="rep-dos rep-acc">' + botones(p.a) + botones(p.b) + '</div>'
+      + '<button type="button" class="rep-no" data-a="' + app._esc(p.a.id) + '" data-b="' + app._esc(p.b.id) + '" onclick="app._descartarRepetido(this.dataset.a, this.dataset.b)">No son el mismo incidente</button></section>';
   },
 
-  _pintarAvisoRepetidos(n) {
+  // En la lista normal: con cuál coincide y en qué, y un toque para compararlos.
+  _htmlRepetido(r, parecidos) {
+    return '<div class="parecido rep-admin">' + parecidos.map(x => { const c = this._compararReportes(r, x);
+      return '<div class="rep-par"><b>Posible repetido de ' + app._esc(x.consecutivo || '(sin consecutivo)') + '</b><small>Coinciden en: ' + app._esc(c.coinciden.join(', ') || 'la hora') + '. ' + app._esc(c.lapso) + '</small>'
+        + '<button type="button" data-par="' + app._esc(this._claveRepetido(r.id, x.id)) + '" onclick="app._verRepetidos(this.dataset.par)">Comparar los dos</button></div>'; }).join('') + '</div>';
+  },
+
+  _pintarAvisoRepetidos(n, parejas) {
     const caja = document.getElementById('avisoRepetidos');
     if (!caja) return;
     if (!n) this._soloRepetidos = false;
     caja.hidden = !n;
-    caja.innerHTML = !n ? '' : '<p>' + n + ' reportes pueden estar repetidos.</p>'
-      + (this._soloRepetidos ? '<small>Compárelos con "Ver" antes de eliminar uno: lo eliminado no se recupera.</small>' : '')
-      + '<button type="button" onclick="app._verRepetidos()">' + (this._soloRepetidos ? 'Ver todos los reportes' : 'Ver solo esos') + '</button>';
+    caja.innerHTML = !n ? '' : '<p>' + n + ' reportes pueden estar repetidos, en ' + parejas + (parejas === 1 ? ' pareja.' : ' parejas.') + '</p>'
+      + (this._soloRepetidos ? '<small>Conserve el más completo. Abra los dos con "Ver" antes de eliminar: lo eliminado no se recupera.</small>' : '')
+      + '<button type="button" onclick="app._verRepetidos()">' + (this._soloRepetidos ? 'Ver todos los reportes' : 'Comparar las parejas') + '</button>';
   },
 
-  _verRepetidos() {
-    this._soloRepetidos = !this._soloRepetidos;
+  _verRepetidos(par) {
+    this._soloRepetidos = par ? true : !this._soloRepetidos;
     const f = document.getElementById('filtroAdmin');
     if (f) f.value = '';
     this.renderizarListaAdmin();
-    document.getElementById('listaReportesAdmin').scrollTop = 0;
+    const lista = document.getElementById('listaReportesAdmin');
+    lista.scrollTop = 0;
+    const el = par && [...lista.querySelectorAll('.rep-pareja')].find(x => x.dataset.par === par);
+    if (el) el.scrollIntoView({ block: 'start' });
   },
 
   async _descartarRepetido(a, b) {
-    const ok = await this.confirmar('No es repetido', 'Se quita la marca entre estos dos reportes en este teléfono. Los reportes no cambian.');
+    const ok = await this.confirmar('No son el mismo incidente', 'Se quita la marca entre estos dos reportes en este teléfono. Los reportes no cambian.');
     if (!ok) return;
     try { localStorage.setItem('no_repetidos', JSON.stringify(this._noRepetidos().concat(this._claveRepetido(a, b)).slice(-500))); }
     catch (e) { this.toast('Este teléfono no pudo guardar el cambio', 'error'); return; }
@@ -5394,11 +5503,17 @@ const app = {
     if (!cont || !this._reportesAdmin) return;
     const f = filtro.toLowerCase();
     const pares = this._marcarRepetidos(this._reportesAdmin);
-    this._pintarAvisoRepetidos(pares.size);
-    let reportes = this._reportesAdmin
+    const reportes = this._reportesAdmin
       .filter(r => !f || (r.consecutivo + ' ' + (r.operadorEmail || '') + ' ' + (r.direccion || '')).toLowerCase().includes(f))
       .sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || ''));
-    if (this._soloRepetidos) reportes = this._juntarRepetidos(reportes, pares);
+    const orden = [...pares.keys()].sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || ''));
+    const parejas = this._parejasRepetidas(orden, pares);
+    this._pintarAvisoRepetidos(pares.size, parejas.length);
+    if (this._soloRepetidos) {
+      const van = parejas.filter(p => reportes.includes(p.a) || reportes.includes(p.b));
+      cont.innerHTML = van.map((p, i) => this._htmlPareja(p, i, van.length)).join('') || '<p>Ninguna pareja coincide con la búsqueda.</p>';
+      return;
+    }
 
     if (reportes.length === 0) {
       cont.innerHTML = '<div class="empty-state" style="padding:20px;text-align:center;color:#666;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-report" xlink:href="#empty-report" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>No hay reportes</div>';
