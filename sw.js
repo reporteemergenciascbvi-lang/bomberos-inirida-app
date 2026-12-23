@@ -1,4 +1,5 @@
-/* Service Worker v6.88 - CBVI Reportes
+/* Service Worker v6.89 - CBVI Reportes
+   v6.89: actividades con horas, revisión de reportes para la bonificación y mejor abrir sin señal.
    v6.88: reportes repetidos por hora y bomberos; RUFE por familia en el EDAN.
    v6.87: ventana de envío, daños por tarjetas, personal por su cuenta y repetidos por parejas.
    v6.84: posibles reportes repetidos marcados en la lista del administrador.
@@ -23,7 +24,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-88';
+const CACHE = 'bomberos-inirida-v6-89';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
@@ -40,13 +41,16 @@ let lentaHasta = 0;
 // v5.99: se agregan los archivos de Leaflet (ahora autoalojados). Antes venían
 // de unpkg.com y NO se cacheaban: sin señal, la libreria del mapa no existia y
 // la pantalla solo podia mostrar el aviso de "revisa tu conexion".
-const ARCHIVOS = ['./', './index.html', './app.js', './logos.js', './manifest.json',
+// v6.89: index.html pide app.js?v=X. Aquí se guardaba sin ese final y no se encontraba: después de instalar o actualizar,
+// abrir sin señal mostraba la pantalla pero ningún botón respondía.
+const FIN = '?v=' + CACHE.replace(/^.*-v/, '').replace('-', '.');
+const ARCHIVOS = ['./', './index.html', './app.js' + FIN, './logos.js' + FIN, './manifest.json',
   './vendor/leaflet/leaflet.js', './vendor/leaflet/leaflet.css'];
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
   e.waitUntil(
-    caches.open(CACHE).then(c => Promise.allSettled(ARCHIVOS.map(a => c.add(a)))).catch(() => {})
+    caches.open(CACHE).then(c => Promise.allSettled(ARCHIVOS.map(a => c.add(new Request(a, { cache: 'reload' }))))).catch(() => {})
   );
 });
 
@@ -78,13 +82,14 @@ self.addEventListener('fetch', (e) => {
       return caches.open(CACHE).then(c => c.put(req, clon));
     }
   }).catch(() => {}));
-  const respaldo = () => caches.match(req).then(resp => {
+  // sinRed: la red ya falló. Ahí sirve la copia aunque sea de otra versión; con la red apenas lenta, no se mezclan.
+  const respaldo = (sinRed) => caches.match(req).then(resp => {
     if (resp) return resp;
     // Solo devolver index.html como respaldo en navegaciones (SPA).
     // Para un JS/CSS/imagen que falte en caché, devolver index.html rompería
     // la app (HTML servido como script). Mejor un error de red limpio.
     if (req.mode === 'navigate') return caches.match('./index.html');
-    return null;
+    return sinRed ? caches.match(req, { ignoreSearch: true }) : null;
   });
   const inicio = Date.now();
   const espera = inicio < lentaHasta ? 0 : ESPERA_RED_MS;   // en modo señal débil, sin esperar
@@ -98,7 +103,7 @@ self.addEventListener('fetch', (e) => {
     red.then(r => { clearTimeout(reloj); dar(r); })
       .catch(() => {
         clearTimeout(reloj);
-        respaldo().then(r => dar(r || Response.error())).catch(() => dar(Response.error()));
+        respaldo(true).then(r => dar(r || Response.error())).catch(() => dar(Response.error()));
       });
   }));
 });

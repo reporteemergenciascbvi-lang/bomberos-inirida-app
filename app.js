@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.88';
+const APP_VERSION = '6.89';
 const APP_VERSION_NOTAS = [
+  'v6.89: Nueva actividad: botones para poner cuánto duró, aviso si las horas quedan muy altas, buscador en la lista y se pueden elegir varias personas de una vez. El comandante revisa los reportes para la bonificación en una sola lista, marcando con un toque cuál es válido. Asistencia de los domingos: ya nadie queda marcado por error y se corrige en la misma pantalla. EDAN: no pisa lo que registró otro teléfono, botón para enviar ahora, se salta entre pasos, buscador de familias, hectáreas con decimales y la fecha del evento aparte. Sin señal, la app abre con los botones funcionando.',
   'v6.88: EDAN: registro RUFE por familia, con los datos de la vivienda, cultivos y animales, y la hoja lista para imprimir. Reportes repetidos: ya no salen solo por estar cerca; se comparan la hora, las salidas y llegadas, y los bomberos que fueron. Copia de seguridad: dice si ya quedó programada.',
   'v6.87: Mapas con foto satelital reciente, nombres de vías y vista de sitios. Actividades: se guardan solas como borrador, muestran cuánto duran y avisan si algo falta o ya se registró. EDAN: marca el punto en el mapa y revisa que las cifras cuadren. Sanciones: muestra cuántas horas quedan antes de registrar.',
   'v6.86: Víctimas: el total ya no se escribe, se cuenta solo con las personas que agregue. Recursos: un solo botón; si elige Personal solo pide los nombres de quienes llegaron por su cuenta. Posibles repetidos: estar cerca ya no basta, pesan más la hora, el relato y la persona afectada, y al comparar se ven las fotos de los dos.',
@@ -677,9 +678,11 @@ const app = {
       this.iniciarGoogleSignIn();
     }
 
+    setInterval(() => this._reintentarSolo(), 180000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) this._reintentarSolo(); });
     window.addEventListener('online', () => {
-      this.toast('Conexión restablecida. Sincronizando...', 'exito');
-      this.sincronizarPendientes(true);
+      this.toast('Volvió la conexión', 'exito');
+      this.sincronizarPendientes(true).catch(() => {});
       this.sincronizarEDANPendientes(true).catch(() => {});  // v6.67
       setTimeout(() => this._enviarErroresCliente(), 5000);  // v6.76
     });
@@ -1174,13 +1177,11 @@ const app = {
     await DB.guardarConfig(clave, perfil);
     // 2. Guardar también en SERVIDOR (sobrevive a limpiar caché del teléfono)
     try {
-      await fetch(URL_BACKEND, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'guardarPerfilBombero', ...perfil })
-      });
+      const d = await this._pedir({ accion: 'guardarPerfilBombero', ...perfil }, 30000);
+      return !!(d && d.ok);
     } catch (e) {
-      console.warn('No se pudo guardar perfil en servidor (se reintentará):', e);
+      console.warn('No se pudo guardar perfil en servidor:', e);
+      return false;
     }
   },
 
@@ -1188,150 +1189,100 @@ const app = {
   // y reconciliarlos con los locales. Sobrevive a borrar caché del teléfono.
   async sincronizarReportesDesdeServidor() {
     if (!this.usuario || !this.usuario.email) return;
+    const correo = this.usuario.email.toLowerCase();
     try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'listarMisReportes', email: this.usuario.email })
-      });
-      const data = await resp.json();
-      if (!data.ok) return;
-
-      const reportesServidor = data.reportes || [];
-      let nuevos = 0;
-      let rehidratados = 0;
-      // Reportes locales indexados por id
-      const locales = await DB.listarReportes();
-      const localesPorId = new Map(locales.map(l => [l.id, l]));
-
-      for (const r of reportesServidor) {
-        if (!r.id) continue;
-        const local = localesPorId.get(r.id);
-
+      const data = await this._pedir({ accion: 'listarMisReportes', email: this.usuario.email });
+      if (!data || !data.ok) return;
+      const servidor = (data.reportes || []).filter(r => r.id), estan = new Set(servidor.map(r => r.id));
+      let nuevos = 0, cambiados = 0, eliminados = 0, porCompletar = 10;   // los incompletos se piden de a pocos por apertura
+      for (const s of servidor) {
+        const local = await DB.obtenerReporte(s.id);
         if (!local) {
-          // Reporte que está en servidor pero NO en local: descargar TODO
-          // (campos planos + fotos + firmas + recursos + víctimas + organizaciones)
-          // para que el bombero vea la info completa al cambiar de dispositivo
-          // o reinstalar la app.
-          const completo = await this._descargarMiReporteCompleto(r.id);
-          const final = completo ? Object.assign({}, r, completo) : r;
-          final.estado = 'enviado';
-          final.sincronizado = true;
-          final._hidratadoServidor = true;
-          await DB.guardarReporte(final);
+          // Está en el servidor y no en este teléfono: se baja todo (otro dispositivo, o app reinstalada).
+          const todo = await this._descargarMiReporteCompleto(s.id);
+          await DB.guardarReporte(Object.assign({}, s, todo || {}, { estado: 'enviado', sincronizado: true, _hidratadoServidor: true }));
           nuevos++;
           continue;
         }
-
-        // Reporte YA está en local pero nunca fue hidratado con el endpoint
-        // nuevo Y le faltan fotos/recursos (descargado con código viejo).
-        // Re-hidratar UNA sola vez para completar la información.
-        const necesitaHidratacion =
-          !local._hidratadoServidor &&
-          local.estado === 'enviado' &&
-          (local.fotos === undefined || local.recursos === undefined);
-        if (necesitaHidratacion) {
-          const completo = await this._descargarMiReporteCompleto(r.id);
-          if (completo) {
-            const merged = Object.assign({}, local, completo);
-            merged._hidratadoServidor = true;
-            merged.estado = 'enviado';
-            merged.sincronizado = true;
-            await DB.guardarReporte(merged);
-            rehidratados++;
-          }
+        // La app anterior dejaba como "borrador" un reporte ya enviado con solo abrirlo para corregir. Vuelve a "enviado" y lo escrito queda aparte.
+        const reabierto = local.estado === 'borrador' && !!local.consecutivo;
+        if (local.estado !== 'enviado' && local.estado !== 'eliminado' && !reabierto) continue;   // sin subir: manda el teléfono
+        let todo = null;
+        if ((local.recursos === undefined || (local._hidratadoServidor && !local.auxCompletos)) && porCompletar > 0) {
+          porCompletar--;
+          todo = await this._descargarMiReporteCompleto(s.id);
+          if (todo && !todo.auxCompletos) porCompletar = 0;   // servidor sin actualizar: no vale la pena seguir pidiendo
         }
+        const ahora = await DB.obtenerReporte(s.id);   // mientras se consultaba, la persona pudo corregirlo o enviarlo
+        if (!ahora || ahora.estado !== local.estado || this._enUso(s.id)) continue;
+        const nuevo = this._unirConServidor(ahora, Object.assign({}, s, todo || {}));
+        if (reabierto) nuevo._edicion = { fecha: ahora.fechaModificacion || new Date().toISOString(), datos: Object.assign({}, ahora) };
+        if (JSON.stringify(nuevo) === JSON.stringify(ahora)) continue;
+        await DB.guardarReporte(nuevo);
+        cambiados++;
       }
-      if (rehidratados > 0) {
-        this.toast(`🔄 Se completó la información de ${rehidratados} reporte(s)`, 'exito');
-        await this.actualizarHome();
+      // Los que ya no vienen en la lista: se confirma uno por uno antes de marcarlos.
+      const faltan = (await DB.listarReportes()).filter(l => l.estado === 'enviado' && l.consecutivo && !estan.has(l.id) && String(l.operadorEmail || '').toLowerCase() === correo);
+      for (const l of faltan.slice(0, 5)) {
+        const d = await this._pedirMiReporte(l.id);
+        if (d && d.ok && !d.reporte && !this._enUso(l.id)) { await this._marcarEliminado(l); eliminados++; }
       }
-
-      if (nuevos > 0) {
-        this.toast(`Se descargaron ${nuevos} reportes del servidor`, 'exito');
-        await this.actualizarHome();
-      }
-
-      // === Auto-sincronización de bonificaciones ===
-      // Para cada reporte LOCAL ya enviado que tenga recursos+personal,
-      // mandar los recursos al servidor. El backend es IDEMPOTENTE: solo
-      // llena la hoja Bonificaciones si está vacía para ese reporte
-      // (no sobreescribe lo que el admin haya registrado manualmente).
-      // Esto permite que los reportes viejos (sin bonificaciones) se
-      // completen automáticamente cuando el bombero original abre su app.
-      this._sincronizarBonificacionesLocales(locales).catch(e =>
-        console.warn('Auto-sync bonificaciones falló:', e)
-      );
-
+      if (nuevos) this.toast(nuevos === 1 ? 'Se descargó un reporte del servidor' : 'Se descargaron ' + nuevos + ' reportes del servidor', 'exito');
+      if (nuevos || cambiados || eliminados) await this.actualizarHome();
     } catch (e) {
       console.warn('Sincronización falló:', e);
     }
   },
 
-  // Descarga UN reporte propio completo desde el servidor (con fotos+firmas+
-  // recursos+víctimas+organizaciones). El backend valida que el email del
+  // Descarga UN reporte propio desde el servidor, con recursos, víctimas y
+  // organizaciones (las fotos y firmas no viajan). El backend valida que el email del
   // solicitante coincida con el operadorEmail del reporte.
   // Devuelve el objeto reporte o null si falla.
   async _descargarMiReporteCompleto(idReporte) {
-    if (!this.usuario || !this.usuario.email) return null;
-    try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          accion: 'obtenerMiReporteCompleto',
-          email: this.usuario.email,
-          idReporte: idReporte
-        })
-      });
-      const text = await resp.text();
-      let data;
-      try { data = JSON.parse(text); } catch (e) { return null; }
-      if (data && data.ok && data.reporte) return data.reporte;
-      return null;
-    } catch (e) {
-      console.warn('No se pudo descargar reporte completo ' + idReporte, e);
-      return null;
-    }
+    const d = await this._pedirMiReporte(idReporte);
+    return (d && d.ok && d.reporte) || null;
   },
 
-  // Recorre los reportes locales del usuario y sube sus recursos al servidor.
-  // El backend decide por sí mismo si ese reporte necesita llenar bonificaciones.
-  async _sincronizarBonificacionesLocales(locales) {
-    if (!this.usuario || !this.usuario.email) return;
-    const candidatos = (locales || []).filter(r =>
-      r &&
-      r.id &&
-      r.estado === 'enviado' &&
-      Array.isArray(r.recursos) &&
-      r.recursos.length > 0
-    );
-    if (candidatos.length === 0) return;
+  // null = no hubo respuesta. { ok: true, reporte: null } = el servidor contestó que ya no existe.
+  async _pedirMiReporte(idReporte) {
+    if (!this.usuario || !this.usuario.email) return null;
+    try {
+      return await this._pedir({ accion: 'obtenerMiReporteCompleto', email: this.usuario.email, idReporte: idReporte }, 25000);
+    } catch (e) { return null; }
+  },
 
-    let sincronizados = 0;
-    for (const r of candidatos) {
-      try {
-        const resp = await fetch(URL_BACKEND, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            accion: 'sincronizarRecursosReporte',
-            email: this.usuario.email,
-            idReporte: r.id,
-            recursos: r.recursos
-          })
-        });
-        const data = await resp.json();
-        if (data && data.ok && data.sincronizado) sincronizados++;
-        // Si responde { omitido: true } no contamos (ya estaba sincronizado)
-      } catch (e) {
-        // Silencioso: si falla, el admin puede registrar manual con los chips
-        console.warn('No se pudo sincronizar bonificaciones del reporte ' + r.id, e);
-      }
+  // Junta la copia del teléfono con la del servidor. Manda el servidor (el comandante pudo corregir algo), pero las fotos,
+  // las firmas y lo que está a medio escribir son del teléfono.
+  _unirConServidor(local, s) {
+    const r = Object.assign({}, local, s, { estado: 'enviado', sincronizado: true });
+    ['fotos', 'firmas'].forEach(k => { if (local[k] !== undefined) r[k] = local[k]; });
+    ['observacionesMando', 'comandanteIncidente'].forEach(k => { if (!s[k] && local[k]) r[k] = local[k]; });   // la base no los tenía antes
+    delete r._actualizar;
+    return r;
+  },
+
+  _enUso(id) {
+    return !!(this._syncEnCurso && this._syncEnCurso.has(id)) || (this.pantallaActual === 'pantallaForm' && !!this.reporteActual && this.reporteActual.id === id);
+  },
+
+  async _marcarEliminado(r) {
+    r.estado = 'eliminado';
+    ['_actualizar', '_edicion', 'fotosNuevas', 'firmasNuevas'].forEach(k => delete r[k]);
+    await DB.guardarReporte(r);
+  },
+
+  // Con el detalle abierto y señal, se trae lo último: número, personal y correcciones del comandante.
+  async _refrescarAbierto(r) {
+    if (r.estado !== 'enviado' || !navigator.onLine) return;
+    const d = await this._pedirMiReporte(r.id), l = d && d.ok ? await DB.obtenerReporte(r.id) : null;
+    if (!l || l.estado !== 'enviado' || this._enUso(r.id)) return;
+    if (!d.reporte) await this._marcarEliminado(l);
+    else {
+      const n = this._unirConServidor(l, d.reporte);
+      if (JSON.stringify(n) === JSON.stringify(l)) return;
+      await DB.guardarReporte(n);
     }
-    if (sincronizados > 0) {
-      this.toast(`✅ ${sincronizados} reporte(s) sincronizaron sus bonificaciones`, 'exito');
-    }
+    if (this.pantallaActual === 'pantallaDetalle' && this.reporteActual && this.reporteActual.id === r.id) await this.verDetalle(r.id, true);
   },
 
   /* v6.05: quién es administrador lo decide la HOJA, no el código.
@@ -1461,6 +1412,7 @@ const app = {
 
     try {
       await DB.guardarConfig('sesion', null);
+      await DB.guardarConfig('asistencia_personal', null);
       // Limpiar reportes ENVIADOS del usuario actual (los descargará del servidor al volver a entrar)
       // Mantenemos los borradores y pendientes (no se han subido aún)
       if (this.usuario && this.usuario.email) {
@@ -1469,7 +1421,7 @@ const app = {
         for (const r of todos) {
           // Borrar reportes enviados del usuario actual
           // (porque están en el servidor y se redescargarán al iniciar sesión)
-          if (r.estado === 'enviado' &&
+          if ((r.estado === 'enviado' || r.estado === 'eliminado') && !r._edicion &&
               r.operadorEmail &&
               r.operadorEmail.toLowerCase() === emailUsuario) {
             try { await DB.eliminarReporte(r.id); } catch (e) { /* ignore */ }
@@ -1509,6 +1461,7 @@ const app = {
   },
 
   async guardarConfig() {
+    let enServidor = true;
     // Datos del usuario (todos pueden editar los suyos)
     if (this.usuario) {
       this.usuario.nombreCompleto = document.getElementById('cfg_perfil_nombre').value.trim();
@@ -1517,7 +1470,7 @@ const app = {
       this.usuario.telefono = document.getElementById('cfg_perfil_telefono').value.trim();
       await DB.guardarConfig('sesion', this.usuario);
       // También actualizar el perfil persistente por correo
-      await this.guardarPerfilBombero();
+      enServidor = await this.guardarPerfilBombero();
       this.actualizarUIUsuario();
     }
 
@@ -1533,7 +1486,8 @@ const app = {
     }
 
     await DB.guardarConfig('app', this.config);
-    this.toast('Configuración guardada', 'exito');
+    if (enServidor) this.toast('Configuración guardada', 'exito');
+    else this.toast('Quedó guardada en este teléfono, pero no llegó al servidor. Vuelva a guardar cuando tenga señal.', 'error');
   },
 
   // ==================== NAVEGACIÓN ====================
@@ -1543,6 +1497,7 @@ const app = {
     if (this._yendoAtras) { this._flashAccion('Cerrando...'); this._veloCierre(); this._yendoAtras = false; }
     else { this._flashAccion('Abriendo...'); }
 
+    if (this.pantallaActual === 'pantallaForm' && pantallaId !== 'pantallaForm') this._dejarEdicionAdmin();
     if (!sinHistorial && this.pantallaActual !== pantallaId) {
       // Solo guardamos en historial las pantallas principales
       if (['pantallaHome', 'pantallaForm', 'pantallaDetalle', 'pantallaConfig', 'pantallaEDAN'].includes(this.pantallaActual)) {
@@ -1629,12 +1584,14 @@ const app = {
      propio botón Guardar/Registrar. */
   _hayCambiosSinGuardar() {
     if (this.pantallaActual === 'pantallaForm') {
-      return { titulo: 'Salir del reporte',
-        mensaje: '¿Desea salir? Los cambios sin guardar se perderán. Use "Borrador" para guardar el progreso.' };
+      if (this._modoEdicionAdmin) return { titulo: 'Salir sin guardar', mensaje: 'Si sale ahora, los cambios de este reporte se pierden. ¿Salir?' };
+      if (this._edicionAparte) return this._textoEdicion(this.leerFormulario()) === this._edicionBase ? null : { titulo: 'Cambios sin enviar',
+        mensaje: 'Quedan guardados en este teléfono, pero todavía no se han enviado. Para seguir, abra el reporte y toque Editar. ¿Salir?' };
+      return this._formVacio() ? null : { titulo: 'Salir del reporte', mensaje: 'Lo escrito queda como borrador en este teléfono. Todavía no se ha enviado. ¿Salir?' };
     }
     if (this.pantallaActual === 'pantallaAsistencia' && this._asistDirty) {
       return { titulo: 'Salir sin guardar',
-        mensaje: '¿Salir de Asistencia? Se perderá lo que marcaste. Usa "Guardar Asistencia" primero.' };
+        mensaje: 'La asistencia no se ha guardado y este teléfono no pudo guardar la copia. Si sale, se pierde lo que marcó. ¿Salir?' };
     }
     if (this.pantallaActual === 'pantallaActividades' && this._actividadTieneDatos()) {
       return { titulo: 'Salir sin guardar',
@@ -1656,14 +1613,20 @@ const app = {
 
   async _confirmarSalidaSiSucio() {
     // v6.67: el EDAN no pregunta: guarda lo escrito como borrador local y sale.
-    if (this.pantallaActual === 'pantallaEDANForm') { await this._edanSalir(); return true; }
+    if (this.pantallaActual === 'pantallaEDANForm') return this._edanSalir();
     const g = this._hayCambiosSinGuardar();
     if (!g) return true;
     if (this.pantallaActual === 'pantallaActividades' && await this._actGuardarBorrador()) {
       this.toast('La actividad quedó como borrador en este teléfono. Todavía no se ha registrado.', 'info');
       return true;
     }
-    return await this.confirmar(g.titulo, g.mensaje);
+    if (this.pantallaActual === 'pantallaAsistencia' && await this._asistGuardarBorrador()) {
+      this.toast('La asistencia del ' + this._fechaCorta(this._asistCargada) + ' quedó en este teléfono. Todavía no se ha guardado en el sistema.', 'info');
+      return true;
+    }
+    const sale = await this.confirmar(g.titulo, g.mensaje);
+    if (sale && this.pantallaActual === 'pantallaForm') await this._autoguardarBorrador();
+    return sale;
   },
 
   /* Los botones "← Volver" de Asistencia/Actividad llaman a esto (antes iban
@@ -1708,6 +1671,14 @@ const app = {
       }
       if (this._visorFoto) {
         this._cerrarFotoRep();
+        history.pushState({ pantalla: this.pantallaActual }, '');
+        return;
+      }
+      // La ventana de más arriba se cancela; si obliga a elegir entre dos cosas, se queda como está.
+      const abierta = [...document.querySelectorAll('.cbvi-modal-js, #_domModal')].filter(m => !m._cerrando).pop();
+      if (abierta) {
+        const cerrar = [...abierta.querySelectorAll('button')].find(b => /^(cancelar|cerrar|volver|ahora no)\b/i.test((b.textContent.trim() || b.getAttribute('aria-label') || '')));
+        if (cerrar) cerrar.click();
         history.pushState({ pantalla: this.pantallaActual }, '');
         return;
       }
@@ -1784,9 +1755,10 @@ const app = {
       });
     }
     // v6.38: los totales SUBEN desde 0 (count-up) en vez de aparecer secos.
-    this._countUp(document.getElementById('statTotal'), reportes.length);
+    this._countUp(document.getElementById('statTotal'), reportes.filter(r => r.estado !== 'eliminado').length);
     this._countUp(document.getElementById('statPendientes'), reportes.filter(r => r.estado === 'pendiente').length);
     this._countUp(document.getElementById('statEnviados'), reportes.filter(r => r.estado === 'enviado').length);
+    this._avisoPendientes(reportes.filter(r => r.estado === 'pendiente').length);
     this._pintarResumenHome(reportes.filter(r => r.estado === 'pendiente').length);
 
     const lista = document.getElementById('listaReportes');
@@ -1813,7 +1785,7 @@ const app = {
           <div class="info">
             <div class="consec">${this._esc(r.consecutivo || 'Sin asignar')}</div>
             <div class="desc">${this._pictoSvg(r.clasificacion)} ${this._esc(tipos)}</div>
-            <div class="fecha">${fecha}</div>
+            <div class="fecha">${fecha}</div>${r._edicion && this.puedeEditarReporte(r).permitido ? '<div class="sin-enviar">Tiene cambios sin enviar</div>' : ''}
           </div>
           <span class="badge ${this._esc(r.estado)}">${this.etiquetaEstado(r.estado)}</span>
         </div>`;
@@ -1850,8 +1822,15 @@ const app = {
     if (tarjeta) tarjeta.classList.toggle('hay', pendientes > 0);
   },
 
+  _avisoPendientes(n) {
+    const aviso = document.getElementById('homePendientes'), p = aviso && aviso.querySelector('p');
+    if (!p) return;
+    aviso.hidden = !n;
+    if (n) p.textContent = n === 1 ? 'Hay un reporte sin enviar. Está en este teléfono y se envía al tener señal.' : 'Hay ' + n + ' reportes sin enviar. Están en este teléfono y se envían al tener señal.';
+  },
+
   etiquetaEstado(estado) {
-    return { borrador: 'Borrador', pendiente: 'Pendiente', enviado: 'Enviado' }[estado] || this._esc(estado);
+    return { borrador: 'Borrador', pendiente: 'Pendiente', enviado: 'Enviado', eliminado: 'Eliminado' }[estado] || this._esc(estado);
   },
 
   // ═══ v5.63 (BUG 10): widget "Sanciones pendientes" en el Home (solo admin) ═══
@@ -1871,7 +1850,7 @@ const app = {
       });
       const data = await resp.json();
       if (!data.ok) { cont.style.display = 'none'; return; }
-      const sanc = (data.sanciones || []).filter(s => Number(s.horasPendientes) > 0);
+      const sanc = (data.sanciones || []).filter(s => Number(s.horasPendientes) > 0 && !s.retirado);
       if (!sanc.length) { cont.style.display = 'none'; return; }
       sanc.sort((a,b) => Number(b.horasPendientes) - Number(a.horasPendientes));
       const enDesercion = sanc.filter(s => s.tipoAlerta === 'DESERCION' || s.tipoAlerta === 'RETIRO').length;
@@ -2222,6 +2201,8 @@ const app = {
 
   async nuevoReporte() {
     const ahora = new Date();
+    this._dejarEdicionAdmin();
+    this._soltarEdicion();
     this.reporteActual = {
       id: this.uuid(),
       consecutivo: '',  // El backend lo asigna al enviar
@@ -2267,6 +2248,7 @@ const app = {
     this.capturarGPS();
     this.actualizarProgreso();
     this.irA('pantallaForm');
+    this._ofrecerEquipo();
   },
 
   limpiarFormulario() {
@@ -2909,8 +2891,11 @@ const app = {
   /* Se comprimen de a una: varias fotos de cámara a la vez agotan la memoria de un teléfono de gama baja. */
   async _agregarFotosFormulario(archivos, slotInicial) {
     const fotosDelReporte = this.fotosTemp;
+    const cupo = 6 - (this._fotosServidor || 0);   // las que ya están en el servidor también ocupan lugar
     const proximoSlot = (preferido) => {
-      if (preferido !== null && preferido !== undefined) return preferido;
+      const elegido = preferido !== null && preferido !== undefined;
+      if (fotosDelReporte.filter(Boolean).length >= cupo && !(elegido && fotosDelReporte[preferido])) return null;
+      if (elegido) return preferido;
       const libre = fotosDelReporte.findIndex(f => !f);
       return libre === -1 ? null : libre;
     };
@@ -2948,7 +2933,7 @@ const app = {
   },
 
   elegirVariasFotos() {
-    if (!this.fotosTemp.some(f => !f)) { this.toast('Ya tiene 6 fotos. Quite una para agregar otra.', 'error'); return; }
+    if (this.fotosTemp.filter(Boolean).length + (this._fotosServidor || 0) >= 6) { this.toast('Ya tiene 6 fotos. Quite una para agregar otra.', 'error'); return; }
     this.fotoSlotActivo = null;
     document.getElementById('inputFotoGaleria').click();
   },
@@ -2973,6 +2958,11 @@ const app = {
   },
 
   quitarFoto(slot) {
+    if (this._mediosAntes && this._mediosAntes.fotos.has(this.fotosTemp[slot])) {
+      this._fotosServidor = (this._fotosServidor || 0) + 1;
+      this._pintarFotosYa();
+      this.toast('Se quita de este teléfono. En el servidor sigue guardada: para borrarla, pídale al administrador.', 'info');
+    }
     this.fotosTemp[slot] = null;
     const slotEl = document.querySelector(`.foto-slot[data-foto="${slot}"]`);
     slotEl.innerHTML = `<span class="icono"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span><span>Foto ${slot+1}</span>`;
@@ -4421,6 +4411,38 @@ const app = {
   },
 
   /* true = seguir. Solo pregunta en reportes nuevos; nunca bloquea si algo falla. */
+  // En una guardia suelen salir los mismos: se ofrece el equipo del último reporte propio.
+  async _ofrecerEquipo() {
+    const caja = document.getElementById('equipoUltimo'), id = (this.reporteActual || {}).id;
+    if (!caja) return;
+    caja.hidden = true; this._equipoUltimo = null;
+    let lista = [];
+    try { lista = await DB.listarReportes(); } catch (e) { return; }
+    const yo = String((this.usuario || {}).email || '').toLowerCase();
+    const u = lista.find(r => r.id !== id && r.estado !== 'eliminado' && String(r.operadorEmail || '').toLowerCase() === yo && (r.recursos || []).some(x => x.responsable || (x.personal || []).length));
+    if (!u || (this.reporteActual || {}).id !== id) return;
+    this._equipoUltimo = u.recursos;
+    caja.hidden = false;
+  },
+
+  async _usarEquipo() {
+    const norm = n => this._normFuerte(n), nombres = x => [x.responsable].concat(x.personal || []).map(n => String(n || '').trim()).filter(Boolean);
+    const ya = this.leerRecursos(), estan = new Set(ya.flatMap(nombres).map(norm)), carros = new Set(ya.map(x => x.recurso));
+    const eq = (this._equipoUltimo || []).filter(x => !carros.has(x.recurso)).map(x => {
+      const g = nombres(x).filter(n => !estan.has(norm(n)));
+      return { recurso: x.recurso, responsable: x.responsable && g[0] === String(x.responsable).trim() ? g.shift() : '', personal: g };
+    });
+    if (!eq.length) { this.toast('Ese equipo ya está en este reporte.', 'info'); return; }
+    const ok = await this._confirmarAsync('<b>Equipo de su último reporte</b>' + eq.map(x => '<p class="equipo-linea"><b>' + this._esc(x.recurso || 'Sin vehículo') + '</b><br>' + this._esc(nombres(x).join(', ') || 'Sin nombres') + '</p>').join('')
+      + 'Después de cargarlo, quite a quien no fue a este incidente.', 'Cargar equipo', 'Cancelar');
+    if (!ok) return;
+    document.querySelectorAll('#tablaRecursos .fila').forEach(f => { if (![...f.querySelectorAll('select, input')].some(i => i.value.trim())) f.remove(); });
+    eq.forEach(x => this.agregarRecurso(x));
+    document.getElementById('equipoUltimo').hidden = true;
+    this.recalcularPersonal(); this.actualizarProgreso(); this._programarAutoguardado();
+    this.toast('Equipo cargado. Quite a quien no fue.', 'exito');
+  },
+
   async _confirmarNoRepetido(r) {
     if (r.consecutivo || this._esEdicionReporteExistente || this._modoEdicionAdmin) return true;
     let lista = [];
@@ -4445,6 +4467,12 @@ const app = {
   // ==================== GUARDAR Y ENVIAR ====================
   async guardarBorrador() {
     const r = this.leerFormulario();
+    if (this._edicionAparte === r.id) {
+      await this._guardarEdicion(r);
+      this.toast('Los cambios quedaron en este teléfono. Todavía no se han enviado.', 'exito');
+      this.irA('pantallaHome');
+      return;
+    }
     r.estado = 'borrador';
     await DB.guardarReporte(r);
     this.toast('Borrador guardado', 'exito');
@@ -4465,8 +4493,10 @@ const app = {
     if (this.pantallaActual !== 'pantallaForm' || !this.reporteActual || this._modoEdicionAdmin) return;
     try {
       const r = this.leerFormulario();
+      if (this._edicionAparte === r.id) return this._textoEdicion(r) === this._edicionBase ? undefined : this._guardarEdicion(r).catch(() => {});
+      if (this._formVacio()) return;   // abrir y salir sin escribir no deja un borrador vacío
       r.estado = 'borrador';
-      DB.guardarReporte(r);   // fire-and-forget: un autoguardado no debe bloquear el llenado
+      return DB.guardarReporte(r);   // quien llama no espera: un autoguardado no debe bloquear el llenado
     } catch (e) { /* si el autoguardado falla, no molestar — el usuario sigue escribiendo */ }
   },
 
@@ -4541,13 +4571,14 @@ const app = {
     // para que el backend actualice la fila + regenere hojas auxiliares
     // (Recursos, Personal, Victimas, Organizaciones, Bonificaciones).
     // Si es uno nuevo: consecutivo vacío → el servidor asigna nuevo.
-    const esEdicion = this._esEdicionReporteExistente && r.id === this._idReporteEditandoBombero;
-    if (esEdicion) {
-      r.consecutivo = this._consecutivoOriginalBombero || '';
-      r._actualizar = true;
-    } else {
-      r.consecutivo = '';
-    }
+    // Un pendiente pudo subir por detrás mientras se corregía: ya tiene número, y también es una edición.
+    let previo = null;
+    try { previo = await DB.obtenerReporte(r.id); } catch (e) {}
+    const numero = (r.id === this._idReporteEditandoBombero && this._consecutivoOriginalBombero) || (previo && previo.consecutivo) || '';
+    const esEdicion = !!numero;
+    r.consecutivo = numero;
+    if (esEdicion) { r._actualizar = true; Object.assign(r, this._mediosNuevos(r, previo)); }
+    else delete r._actualizar;
 
     await DB.guardarReporte(r);
 
@@ -4555,9 +4586,7 @@ const app = {
     this.irA('pantallaHome');
 
     // Limpiar bandera de edición después de enviar
-    this._esEdicionReporteExistente = false;
-    this._idReporteEditandoBombero = null;
-    this._consecutivoOriginalBombero = '';
+    this._soltarEdicion();
     await this._subirConAviso(r, esEdicion);
   },
 
@@ -4589,10 +4618,12 @@ const app = {
   async _ventanaEnvio(o) {
     const { pintar, espera, cerrar } = this._cajaEnvio();
     try {
-      let salir = espera();
-      pintar('subiendo', o.titulo, ['Espere: no cierre la app ni lo haga otra vez.', o.nota], '');
-      const lento = setTimeout(() => pintar('subiendo', o.titulo, ['Sigue subiendo: la señal está lenta.', 'No lo haga otra vez.'], o.alSeguir ? 'Seguir usando la app' : ''), 10000);
-      const trabajo = o.tarea().catch(e => ({ ok: false, titulo: 'No se pudo guardar', texto: [e.message] }));
+      let salir = espera(), titulo = o.titulo, tarde = false;
+      const pinta = () => tarde ? pintar('subiendo', titulo, ['Sigue subiendo: la señal está lenta.', 'No lo haga otra vez.'], o.alSeguir ? 'Seguir usando la app' : '')
+        : pintar('subiendo', titulo, ['Espere: no cierre la app ni lo haga otra vez.', o.nota], '');
+      pinta();
+      const lento = setTimeout(() => { tarde = true; pinta(); }, 10000);
+      const trabajo = o.tarea(t => { titulo = t; pinta(); }).catch(e => ({ ok: false, titulo: 'No se pudo guardar', texto: [e.message] }));
       const r = await Promise.race([trabajo, salir]);
       clearTimeout(lento);
       if (r === 'toque') { trabajo.then(o.alSeguir); return { sigue: true }; }
@@ -4616,13 +4647,13 @@ const app = {
   /* Ventana de envío. Antes la app volvía al inicio y subía el reporte por detrás, sin decir si había
      llegado: con fotos y poca señal parecía que no pasó nada, y lo volvían a hacer con otro id. */
   async _subirConAviso(r, esEdicion) {
-    const { pintar, espera, cerrar } = this._cajaEnvio(), nFotos = (r.fotos || []).filter(Boolean).length;
+    const { pintar, espera, cerrar } = this._cajaEnvio(), nFotos = ((esEdicion ? r.fotosNuevas : r.fotos) || []).filter(Boolean).length;
     const guardado = 'Quedó guardado en este teléfono y se enviará al volver la señal o al abrir la app. No lo haga otra vez.';
     try {
       if (!navigator.onLine || !this.config.urlBackend) {
         const fin = espera(); pintar('guardado', 'Sin internet', [guardado], 'Entendido'); await fin; return;
       }
-      this._rechazoEnvio = ''; this._parecidoEnvio = '';
+      this._rechazoEnvio = ''; this._parecidoEnvio = ''; this._fotosEnvio = '';
       const titulo = esEdicion ? 'Subiendo los cambios…' : 'Subiendo el reporte…', calma = 'Espere: no cierre la app ni lo haga otra vez.';
       const fotos = nFotos ? 'Lleva ' + nFotos + (nFotos === 1 ? ' foto' : ' fotos') + ': puede tardar.' : '';
       let salir = espera();
@@ -4636,14 +4667,16 @@ const app = {
         return;
       }
       salir = espera();
-      if (res) pintar('recibido', esEdicion ? 'Cambios recibidos' : 'Reporte recibido', [r.consecutivo ? 'Quedó con el número ' + r.consecutivo + '.' : '', this._parecidoEnvio ? 'Se parece al ' + this._parecidoEnvio + '. Si es el mismo incidente, avísele al administrador.' : ''], 'Listo');
+      if (res) pintar('recibido', esEdicion ? 'Cambios recibidos' : 'Reporte recibido', [r.consecutivo ? 'Quedó con el número ' + r.consecutivo + '.' : '', this._parecidoEnvio ? 'Se parece al ' + this._parecidoEnvio + '. Si es el mismo incidente, avísele al administrador.' : '', this._fotosEnvio], 'Listo');
+      else if (r.estado === 'eliminado') pintar('guardado', 'Este reporte ya no existe', ['El administrador lo eliminó del sistema. Los cambios no se guardaron allá.'], 'Entendido');
       else if (this._rechazoEnvio) pintar('guardado', 'El servidor no lo aceptó', [this._rechazoEnvio, 'Quedó guardado en este teléfono. Avísele al administrador y no lo haga otra vez.'], 'Entendido');
       else pintar('guardado', 'Todavía no se pudo enviar', [guardado], 'Entendido');
       await salir;
     } finally { cerrar(); }
   },
 
-  async sincronizarReporte(reporte) {
+  // `callado`: quien llama da el aviso (los reintentos automáticos no deben llenar la pantalla de mensajes).
+  async sincronizarReporte(reporte, callado) {
     if (!this.config.urlBackend) return false;
     // v5.84: candado por reporte — si este id ya tiene un envío EN CURSO
     // (toques repetidos, o botón + sincronización automática a la vez), no
@@ -4654,6 +4687,12 @@ const app = {
     try {
       const payload = { ...reporte, token: this.config.token || '' };
       delete payload._pasos;   // avance del formulario: solo le sirve a este teléfono
+      delete payload._edicion;
+      if (payload._actualizar && payload.consecutivo) {
+        delete payload.fotos; delete payload.firmas;   // van solo las nuevas (fotosNuevas, firmasNuevas)
+        // Sin esto, el servidor no vacía una lista: no sabe si la persona quitó todo o si la copia venía incompleta.
+        payload.auxCompletos = reporte.auxCompletos === true || !reporte._hidratadoServidor;
+      }
       // Usamos modo 'cors' para PODER LEER la respuesta del servidor
       // El servidor devuelve el consecutivo asignado oficialmente
       const resp = await fetch(this.config.urlBackend, {
@@ -4675,7 +4714,11 @@ const app = {
         if (!data || data.ok !== true) {
           console.warn('Servidor rechazó el reporte:', data && data.error);
           this._rechazoEnvio = String((data && data.error) || 'Error desconocido');
-          if (!this._avisoEnvio) this.toast('El servidor no aceptó el reporte: ' + ((data && data.error) || 'error desconocido') + '. Queda pendiente y se reintentará.', 'error');
+          if (data && data.eliminado) {   // lo borró el administrador: reintentar no sirve
+            await this._marcarEliminado(reporte);
+            this.actualizarHome();
+          }
+          if (!this._avisoEnvio && !callado) this.toast('El servidor no aceptó el reporte: ' + ((data && data.error) || 'error desconocido') + '. Queda pendiente y se reintentará.', 'error');
           return false;
         }
         if (data.consecutivo) consecutivoServidor = data.consecutivo;
@@ -4684,13 +4727,17 @@ const app = {
         // v5.96: si Drive rechazó alguna foto (muy pesada, permisos de carpeta),
         // antes fallaba EN SILENCIO y el reporte quedaba sin esa foto para
         // siempre. Ahora se avisa a la unidad en el momento del envío.
-        try {
-          if (Array.isArray(data.urlsFotos) && (reporte.fotos || []).length) {
-            const enviadas = Math.min((reporte.fotos || []).length, 6);
-            const subidas = data.urlsFotos.filter(u => u).length;
-            if (subidas < enviadas) this.toast('⚠️ ' + (enviadas - subidas) + ' foto(s) no se pudieron guardar en Drive (el resto del reporte quedó bien). Avísale al administrador.', 'error');
-          }
-        } catch (eW) {}
+        // Las que faltaron quedan en `fotosNuevas`: al editar y enviar otra vez se vuelven a subir solas.
+        const porSubir = (reporte._actualizar ? reporte.fotosNuevas : reporte.fotos) || [];
+        const mal = Array.isArray(data.urlsFotos) ? porSubir.slice(0, 6).filter((f, i) => !data.urlsFotos[i])
+          : reporte._actualizar ? (data.fotosSubidas === undefined && !data.fotosMal ? (data.actualizado && porSubir.length && data.fotosFaltaron === undefined ? porSubir : []) : porSubir.filter((f, i) => (data.fotosMal || []).includes(i))) : [];
+        const subidas = Array.isArray(data.urlsFotos) ? data.urlsFotos.filter(Boolean).length : (reporte.numFotos || 0) + (data.fotosSubidas || 0);
+        if (Array.isArray(data.urlsFotos) || data.fotosSubidas) reporte.numFotos = subidas;
+        if (mal.length) reporte.fotosNuevas = mal; else delete reporte.fotosNuevas;
+        if (!data.firmasFaltaron) delete reporte.firmasNuevas;
+        const falta = [mal.length ? (mal.length === 1 ? 'una foto' : mal.length + ' fotos') : '', data.firmasFaltaron ? 'una firma' : ''].filter(Boolean).join(' y ');
+        this._fotosEnvio = falta ? 'No se pudo guardar ' + falta + '. El resto quedó bien. Abra el reporte, toque Editar y envíe otra vez para volver a subir lo que faltó.' : '';
+        if (falta && !this._avisoEnvio) this.toast(this._fotosEnvio, 'error');
       } catch (e) {
         // Respuesta ilegible = SIN confirmación → queda pendiente (reintento
         // seguro: el backend detecta el id repetido y no duplica).
@@ -4706,7 +4753,16 @@ const app = {
       reporte.estado = 'enviado';
       reporte.fechaEnviado = new Date().toISOString();
       delete reporte._actualizar; // bandera temporal, no debe persistir local
-      await DB.guardarReporte(reporte);
+      const enTelefono = await DB.obtenerReporte(reporte.id);
+      if (enTelefono && enTelefono.estado === 'pendiente' && enTelefono.fechaModificacion !== reporte.fechaModificacion) {
+        // Mientras subía, la persona lo corrigió otra vez: lo de ahora sigue pendiente, ya con su número.
+        Object.assign(enTelefono, { consecutivo: reporte.consecutivo, numFotos: reporte.numFotos, _actualizar: true });
+        if (!enTelefono.fotosNuevas) Object.assign(enTelefono, { fotosNuevas: (enTelefono.fotos || []).filter(f => !(reporte.fotos || []).includes(f)) });
+        await DB.guardarReporte(enTelefono);
+      } else {
+        if (enTelefono && enTelefono._edicion) reporte._edicion = enTelefono._edicion;
+        await DB.guardarReporte(reporte);
+      }
       this.actualizarHome();
       return true;
     } catch (err) {
@@ -4734,6 +4790,8 @@ const app = {
     if (!ok) return;
 
     await this._conBloqueo(btn, 'Renumerando...', async () => {
+    const pwd = await this._obtenerPwdAdmin('Escriba la contraseña de administrador para renumerar todos los reportes');
+    if (!pwd) return;
     this.toast('Renumerando... espere', 'exito');
     try {
       const resp = await fetch(this.config.urlBackend, {
@@ -4742,6 +4800,7 @@ const app = {
         body: JSON.stringify({
           accion: 'renumerar',
           adminEmail: this.usuario.email,
+          adminPassword: pwd,
           token: this.config.token || ''
         })
       });
@@ -4992,7 +5051,8 @@ const app = {
       '⚠️ ¿Confirmar cierre de mes?',
       `Se renumerarán ${info.cambiosRealizarian} reportes de ${info.nombreMes} ${info.anio}. Esta acción NO se puede deshacer. ¿Continuar?`
     );
-    if (!ok) { this._cierreMesPendiente = null; return; }
+    const pwd = ok && await this._obtenerPwdAdmin('Escriba la contraseña de administrador para cerrar el mes');
+    if (!pwd) { this._cierreMesPendiente = null; return; }
     this._aplicandoCierreMes = true;
     this.toast('Aplicando cierre de mes... espere', 'exito');
 
@@ -5003,6 +5063,7 @@ const app = {
         body: JSON.stringify({
           accion: 'cerrarMesYRenumerar',
           adminEmail: this.usuario.email,
+          adminPassword: pwd,
           mes: info.mes,
           anio: info.anio,
           token: this.config.token || ''
@@ -5088,6 +5149,7 @@ const app = {
 
   _resetVistaPanelAdmin() {
     this._vistaPanel('reportes');
+    this._revAbierta = false; this._adminVer = 40;
     const viendo = document.getElementById('panelAdminViendo');
     const editando = document.getElementById('panelAdminEditando');
     const wrap = document.getElementById('listaReportesAdminWrap');
@@ -5553,7 +5615,7 @@ const app = {
   async cargarReportesAdmin() {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont) return;
-    cont.innerHTML = this._skeleton(4);
+    if (!this._revAbierta) cont.innerHTML = this._skeleton(4);
     try {
       const resp = await fetch(URL_BACKEND, {
         method: 'POST',
@@ -5582,7 +5644,9 @@ const app = {
         cont.innerHTML = '<div style="padding:20px;text-align:center;color:#666;">El servidor respondió correctamente, pero no hay reportes registrados aún.</div>';
         return;
       }
-      this.renderizarListaAdmin();
+      this._revRecuperar();
+      this._revVer(!!this._revAbierta);
+      this.filtrarAdmin();
       this._animarEntradaLista(cont);   // v6.36: las tarjetas entran escalonadas al cargar (no al filtrar)
     } catch (e) {
       { const _d=document.createElement("div"); _d.style.cssText="padding:20px;color:#c00;"; _d.textContent="Error de red: "+(e.message||"")+". Verifica tu conexión."; cont.innerHTML=""; cont.appendChild(_d); }
@@ -5728,7 +5792,7 @@ const app = {
     this._fotosRepOcupado = true;
     try {
       for (;;) {
-        const faltan = [...new Set([...document.querySelectorAll('#listaReportesAdmin .rep-fotos')].map(x => x.dataset.rep))].filter(id => this._fotosRep[id] === undefined).slice(0, 12);
+        const faltan = [...new Set([...document.querySelectorAll('#listaReportesAdminWrap .rep-fotos')].map(x => x.dataset.rep))].filter(id => this._fotosRep[id] === undefined).slice(0, 12);
         if (!faltan.length) break;
         let d = null;
         try {
@@ -5743,7 +5807,7 @@ const app = {
   },
 
   _pintarFotosParejas() {
-    document.querySelectorAll('#listaReportesAdmin .rep-fotos').forEach(c => {
+    document.querySelectorAll('#listaReportesAdminWrap .rep-fotos').forEach(c => {
       const l = this._fotosRep[c.dataset.rep];
       if (l === undefined || c.dataset.listo === '1') return;
       c.dataset.listo = '1';
@@ -5755,7 +5819,7 @@ const app = {
 
   _reintentarFotos() {
     Object.keys(this._fotosRep).forEach(id => { if (this._fotosRep[id] === null) delete this._fotosRep[id]; });
-    document.querySelectorAll('#listaReportesAdmin .rep-fotos').forEach(c => { if (this._fotosRep[c.dataset.rep] === undefined) { c.dataset.listo = ''; c.innerHTML = '<span>Cargando…</span>'; } });
+    document.querySelectorAll('#listaReportesAdminWrap .rep-fotos').forEach(c => { if (this._fotosRep[c.dataset.rep] === undefined) { c.dataset.listo = ''; c.innerHTML = '<span>Cargando…</span>'; } });
     this._cargarFotosParejas();
   },
 
@@ -5820,13 +5884,256 @@ const app = {
     });
   },
 
+
+  // ─── Revisión para la bonificación: el comandante marca qué reporte vale ──────────────────
+  _revVer(abierta) {
+    const caja = document.getElementById('revisionCaja'), l = this._reportesAdmin || [];
+    if (!caja) return;
+    if (!l.length || !('huella' in l[0])) { caja.innerHTML = ''; return; }   // servidor sin actualizar
+    this._revAbierta = abierta;
+    document.getElementById('listaReportesTodos').hidden = abierta;
+    if (!abierta) {
+      const meses = this._revMeses(), m = meses.find(x => x.faltan) || meses[0];
+      caja.innerHTML = '<div class="aviso-ambar"><p><b>Revisión para la bonificación</b></p><p>' + (m.faltan ? this._mesTexto(m.mes) + ': faltan ' + m.faltan + ' de ' + m.total + ' reportes por revisar.' : 'Todos los reportes están revisados.') + '</p><button type="button" class="btn-linea" onclick="app._revAbrir()">' + (m.faltan ? 'Revisar' : 'Ver la revisión') + '</button></div>';
+      return;
+    }
+    this._revPintar();
+  },
+
+  _revAbrir() {
+    const meses = this._revMeses();
+    this._revMes = (meses.find(x => x.faltan) || meses[0]).mes; this._revUno = null; this._revSaltados = new Set(); this._revDeshacer = null;
+    this._revVer(true); window.scrollTo(0, 0);
+  },
+
+  _mesTexto(m) { const [a, n] = String(m).split('-'); return n ? ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'][n - 1] + ' de ' + a : 'Sin fecha'; },
+  _mesDeReporte(r) { return String(this._isoADatetimeLocal(r.fechaLlamada || r.fechaCreacion) || '').slice(0, 7); },
+  _estadoRevision(r) { return r.revision && r.revision.estado && !r.revision.cambio ? r.revision.estado : ''; },
+
+  /* Del más reciente al más viejo, pero primero el mes pasado y los que tengan faltantes. */
+  _revMeses() {
+    const o = {};
+    (this._reportesAdmin || []).forEach(r => { const m = this._mesDeReporte(r), x = o[m] = o[m] || { mes: m, total: 0, faltan: 0 }; x.total++; if (!this._estadoRevision(r)) x.faltan++; });
+    return Object.values(o).sort((a, b) => b.mes.localeCompare(a.mes));
+  },
+
+  _msDe(f) { const t = String(this._isoADatetimeLocal(f) || '').slice(0, 16); return t ? Date.parse(t + ':00Z') : NaN; },
+
+  /* Mismo bombero en dos emergencias a la vez: { id: ['ANA PEÑA estaba en RE-… a esa hora'] } */
+  _crucesReportes(reportes, repetidos) {
+    const por = {}, o = {};
+    reportes.forEach(r => { const a = this._msDe(r.fechaSalida || r.fechaLlamada), b = this._msDe(r.fechaCierre); if (b > a && b - a < 864e5) (r.bonif || []).forEach(n => { const k = this._normFuerte(n); (por[k] = por[k] || []).push({ r, a, b, n }); }); });
+    Object.values(por).forEach(l => { l.sort((x, y) => x.a - y.a); for (let i = 0; i < l.length; i++) for (let j = i + 1; j < l.length && l[j].a < l[i].b; j++) {
+      const x = l[i], y = l[j]; if (x.r === y.r || (repetidos.get(x.r) || []).includes(y.r)) continue;
+      [[x, y], [y, x]].forEach(([p, q]) => { (o[p.r.id] = o[p.r.id] || []).push(p.n + ' también aparece en ' + (q.r.consecutivo || 'otro reporte') + ' a esa hora'); });
+    } });
+    return o;
+  },
+
+  /* Lo que el comandante tendría que mirar. Sin avisos = listo para validar. No decide nada por sí sola. */
+  _avisosRevision(r, x) {
+    const a = [], ms = f => this._msDe(f), ll = ms(r.fechaLlamada), sal = ms(r.fechaSalida), lle = ms(r.fechaLlegada), cie = ms(r.fechaCierre), hay = v => String(v || '').trim();
+    if (r.revision && r.revision.cambio) a.push('Cambió después de que lo revisaron (estaba ' + (r.revision.estado === 'VALIDO' ? 'válido' : 'como no válido') + ')');
+    (x.repetidos.get(r) || []).forEach(o => a.push('Puede estar repetido con ' + (o.consecutivo || 'otro reporte') + ': ' + this._sonParecidos(this._datosParecido(r), this._datosParecido(o))));
+    if (!(r.bonif || []).length) a.push('No dice qué bomberos fueron');
+    const raros = !x.base.size ? [] : (r.bonif || []).filter(n => !x.base.has(this._normFuerte(n)));
+    if (raros.length) a.push(raros.join(', ') + (raros.length === 1 ? ' no está' : ' no están') + ' en la base de personal');
+    (x.cruces[r.id] || []).forEach(t => a.push(t));
+    if (hay(r.narrativa).length + hay(r.acciones).length < 25) a.push(hay(r.narrativa) || hay(r.acciones) ? 'El relato es muy corto' : 'No tiene relato ni acciones');
+    if (!hay(r.direccion) && !hay(r.barrio)) a.push('No dice el lugar');
+    if (!(r.clasificacion || []).length) a.push('No dice qué tipo de incidente fue');
+    const sin = [[ll, 'llamada'], [lle, 'llegada'], [cie, 'cierre']].filter(h => isNaN(h[0])).map(h => h[1]);
+    if (sin.length) a.push('Falta la hora de ' + sin.join(' y '));
+    const orden = [ll, sal, lle, cie].filter(t => !isNaN(t));
+    if (orden.some((t, i) => i && t < orden[i - 1])) a.push('Las horas están en desorden');
+    else if (cie - ll > 864e5) a.push('Entre la llamada y el cierre pasa más de un día');
+    if (ll > x.ahora + 36e5) a.push('La fecha es futura');
+    const cre = ms(r.fechaCreacion); if (cre - ll > 3 * 864e5) a.push('Se llenó ' + Math.floor((cre - ll) / 864e5) + ' días después');
+    if (!r.numFotos) a.push('No tiene fotos');
+    return a;
+  },
+
+  _revDatos() {
+    const todos = this._reportesAdmin, repetidos = this._marcarRepetidos(todos);
+    const x = { repetidos, cruces: this._crucesReportes(todos, repetidos), base: new Set(this._rosterVigente().map(n => this._normFuerte(n))), ahora: this._msDe(new Date().toISOString()) };
+    const d = { listos: [], mirar: [], hechos: [], avisos: new Map() };
+    todos.filter(r => this._mesDeReporte(r) === this._revMes).sort((a, b) => this._msDe(a.fechaLlamada) - this._msDe(b.fechaLlamada)).forEach(r => {
+      const av = this._avisosRevision(r, x); d.avisos.set(r, av);
+      (this._estadoRevision(r) ? d.hechos : av.length ? d.mirar : d.listos).push(r);
+    });
+    return d;
+  },
+
+  _revCuando(r) { const f = String(this._isoADatetimeLocal(r.fechaLlamada) || ''); return f ? this._fechaCorta(f) + ', ' + this._hora12(f.slice(11, 16)) : 'Sin fecha'; },
+  _revLinea(r) { const e = v => app._esc(v); return '<b>' + e(r.consecutivo || '(sin consecutivo)') + '</b><span>' + e(this._revCuando(r)) + '</span><span>' + e([(r.clasificacion || []).join(', '), r.direccion, r.barrio].filter(Boolean).join('. ')) + '</span><span>' + (r.bonif && r.bonif.length ? e(r.bonif.join(', ')) : 'Sin bomberos') + '</span>'; },
+
+  _revPintar() {
+    const caja = document.getElementById('revisionCaja'), d = this._revD = this._revDatos(), e = v => app._esc(v), meses = this._revMeses(), id = r => ' data-id="' + e(r.id) + '"';
+    const val = d.hechos.filter(r => r.revision.estado === 'VALIDO').length, total = d.hechos.length + d.listos.length + d.mirar.length, no = d.hechos.length - val;
+    const uno = this._revUno && this._reportesAdmin.find(r => String(r.id) === this._revUno);
+    const cab = '<div class="rev-cab">' + (uno ? '' : '<h3>Revisión para la bonificación</h3><label>Mes<select onchange="app._revMes=this.value;app._revUno=null;app._revDeshacer=null;app._revPintar()">' + meses.map(m => '<option value="' + e(m.mes) + '"' + (m.mes === this._revMes ? ' selected' : '') + '>' + this._mesTexto(m.mes) + (m.faltan ? ' (faltan ' + m.faltan + ')' : ' (listo)') + '</option>').join('') + '</select></label>')
+      + '<p role="status">' + d.hechos.length + ' de ' + total + ' revisados: ' + val + (val === 1 ? ' válido' : ' válidos') + ', ' + no + (no === 1 ? ' no válido' : ' no válidos') + '.</p><progress max="' + (total || 1) + '" value="' + d.hechos.length + '" aria-label="Avance de la revisión"></progress><p id="revGuardado" role="status"></p>' + this._revHtmlDeshacer() + '</div>';
+    if (uno) { caja.innerHTML = cab + this._revTarjeta(uno, d); this._revPintarGuardado(); this._cargarFotosParejas(); return; }
+    caja.innerHTML = cab
+      + (d.mirar.length ? '<section class="rev-sec"><h4>Con algo por mirar: ' + d.mirar.length + '</h4><p>Se muestran uno por uno, con lo que hay que revisar.</p><button type="button" class="btn-linea lleno" onclick="app._revSiguiente()">Revisar uno por uno</button></section>' : '')
+      + (d.listos.length ? '<section class="rev-sec"><h4>Completos: ' + d.listos.length + '</h4><p>Tienen lugar, horas en orden, relato, fotos y bomberos, y no se parecen a otro. Quite la marca del que no quiera validar todavía.</p>'
+        + d.listos.map(r => '<div class="rev-fila"><label><input type="checkbox" checked' + id(r) + ' onchange="app._revContar()"><span class="solo-lector">Validar ' + e(r.consecutivo) + '</span></label><button type="button"' + id(r) + ' onclick="app._revMostrar(this.dataset.id)">' + this._revLinea(r) + '</button></div>').join('')
+        + '<button type="button" class="btn-linea lleno" id="revValidar" onclick="app._revValidarListos()">Marcar ' + d.listos.length + (d.listos.length === 1 ? ' como válido' : ' como válidos') + '</button></section>' : '')
+      + (!d.mirar.length && !d.listos.length ? '<section class="rev-sec"><h4>Mes revisado</h4><p>Ya puede sacar la planilla.</p></section>' : '')
+      + '<section class="rev-sec"><button type="button" class="btn-linea" onclick="app._revPlanilla()">Imprimir la planilla del mes</button><button type="button" class="btn-linea" onclick="app._revCsv()">Descargar para Excel</button></section>'
+      + (d.hechos.length ? '<details class="rev-sec"><summary>Ya revisados: ' + d.hechos.length + '</summary>' + d.hechos.map(r => '<div class="rev-fila"><button type="button"' + id(r) + ' onclick="app._revMostrar(this.dataset.id)"><i class="rev-estado' + (r.revision.estado === 'VALIDO' ? '' : ' no') + '">' + (r.revision.estado === 'VALIDO' ? 'Válido' : 'No válido: ' + e(r.revision.motivo)) + '</i>' + this._revLinea(r) + (r.revision.por ? '<span>Revisó: ' + e(r.revision.por) + '</span>' : '') + '</button></div>').join('') + '</details>' : '')
+      + '<button type="button" class="btn-linea" onclick="app._revVer(false)">Volver a los reportes</button>';
+    this._revPintarGuardado();
+  },
+
+  _revTarjeta(r, d) {
+    const e = v => app._esc(v), av = d.avisos.get(r) || [], est = this._estadoRevision(r), pos = d.mirar.indexOf(r), h = f => { const t = String(this._isoADatetimeLocal(f) || ''); return t ? this._hora12(t.slice(11, 16)) : 'no dice'; };
+    return '<section class="rev-uno" aria-label="Reporte por revisar">' + (pos >= 0 ? '<p>Quedan ' + d.mirar.length + ' por mirar</p>' : '') + '<h4>' + e(r.consecutivo || '(sin consecutivo)') + '</h4>'
+      + (est ? '<p><i class="rev-estado' + (est === 'VALIDO' ? '' : ' no') + '">' + (est === 'VALIDO' ? 'Válido' : 'No válido: ' + e(r.revision.motivo)) + '</i>' + (r.revision.por ? ' Revisó: ' + e(r.revision.por) : '') + '</p>' : '')
+      + (av.length ? '<ul class="aviso-ambar">' + av.map(t => '<li>' + e(t) + '</li>').join('') + '</ul>' : '')
+      + '<p><b>' + e((r.clasificacion || []).join(', ') || 'Sin tipo') + '</b></p><p>' + e(this._revCuando(r)) + '</p><p>' + ['Salida: ' + h(r.fechaSalida), 'llegada: ' + h(r.fechaLlegada), 'cierre: ' + h(r.fechaCierre)].join(', ') + '</p>'
+      + '<p>' + e([r.direccion, r.barrio, r.municipio].filter(Boolean).join(', ') || 'Sin lugar') + '</p><p><b>Bomberos (' + (r.bonif || []).length + '):</b> ' + e((r.bonif || []).join(', ') || 'ninguno') + '</p>'
+      + '<p><b>Relato:</b> ' + e(r.narrativa || 'no tiene') + '</p>' + (r.acciones ? '<p><b>Acciones:</b> ' + e(r.acciones) + '</p>' : '') + '<p>Lo llenó: ' + e(r.operador || r.operadorEmail || 'no dice') + '</p>'
+      + (r.numFotos ? '<div class="rep-fotos" data-rep="' + e(r.id) + '" data-num="' + e(r.consecutivo) + '"><span>Cargando fotos…</span></div>' : '')
+      + '<div class="rev-dos"><button type="button" class="si" onclick="app._revDecidir(\'VALIDO\')">Válido</button><button type="button" class="no" onclick="app._revDecidir(\'NO_VALIDO\')">No válido</button></div>'
+      + (est ? '<button type="button" class="btn-linea" onclick="app._revDecidir(\'PENDIENTE\')">Dejarlo sin revisar</button>' : d.mirar.length > 1 || pos < 0 ? '<button type="button" class="btn-linea" onclick="app._revSaltar()">' + (pos >= 0 ? 'Dejarlo para después' : 'Volver a la revisión') + '</button>' : '')
+      + '<button type="button" class="btn-linea" data-id="' + e(r.id) + '" onclick="app.verReporteAdmin(this.dataset.id)">Ver el reporte completo</button><button type="button" class="btn-linea" onclick="app._revUno=null;app._revPintar()">Salir de este reporte</button></section>';
+  },
+
+  _revMostrar(id) { this._revUno = String(id); this._revPintar(); document.getElementById('revisionCaja').scrollIntoView({ block: 'start' }); },
+
+  _revSiguiente() {
+    const d = this._revDatos(), s = d.mirar.find(r => !this._revSaltados.has(String(r.id)));
+    if (s) return this._revMostrar(s.id);
+    this._revSaltados.clear(); this._revUno = null; this._revPintar();
+    this.toast(d.mirar.length ? 'Quedaron ' + d.mirar.length + ' para después' : 'Listo: no queda ninguno por mirar', d.mirar.length ? 'info' : 'exito');
+  },
+
+  _revSaltar() { if (!this._revD.mirar.some(r => String(r.id) === this._revUno)) { this._revUno = null; this._revPintar(); return; } this._revSaltados.add(this._revUno); this._revSiguiente(); },
+
+  async _revDecidir(estado) {
+    const id = this._revUno, pendiente = this._revD.mirar.some(r => String(r.id) === id);
+    const motivo = estado === 'NO_VALIDO' ? await this._revMotivo() : '';
+    if (motivo === null || this._revUno !== id) return;
+    this._revAplicar([id], estado, motivo);
+    if (pendiente) this._revSiguiente(); else { this._revUno = null; this._revPintar(); }
+  },
+
+  _revMotivo() {
+    return new Promise(listo => {
+      const modal = document.createElement('div');
+      modal.className = 'cbvi-modal-js elegir-varias';
+      modal.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Por qué no es válido"><h3>¿Por qué no es válido?</h3>' + ['Está repetido', 'No fue una emergencia', 'Faltan datos', 'No fueron esos bomberos'].map(m => '<button type="button" class="btn-linea" data-m="' + m + '">' + m + '</button>').join('')
+        + '<label style="margin-top:12px">Otro motivo<input type="text" maxlength="200"></label><button type="button" class="btn-linea lleno" data-ok>Guardar ese motivo</button><button type="button" class="btn-linea" data-no>Cancelar</button></div>';
+      document.body.appendChild(modal);
+      const fin = m => { this._cerrarModalJS(modal); listo(m); }, otro = modal.querySelector('input');
+      modal.querySelectorAll('[data-m]').forEach(b => { b.onclick = () => fin(b.dataset.m); });
+      modal.querySelector('[data-ok]').onclick = () => { if (otro.value.trim()) fin(otro.value.trim()); else { this.toast('Escriba el motivo', 'error'); otro.focus(); } };
+      modal.querySelector('[data-no]').onclick = () => fin(null);
+    });
+  },
+
+  _revContar() { const n = document.querySelectorAll('#revisionCaja .rev-fila input:checked').length, b = document.getElementById('revValidar'); b.disabled = !n; b.textContent = n ? 'Marcar ' + n + (n === 1 ? ' como válido' : ' como válidos') : 'Marque al menos uno'; },
+
+  _revValidarListos() {
+    const ids = [...document.querySelectorAll('#revisionCaja .rev-fila input:checked')].map(c => c.dataset.id);
+    if (ids.length) { this._revAplicar(ids, 'VALIDO', ''); this._revPintar(); document.getElementById('revisionCaja').scrollIntoView({ block: 'start' }); }
+  },
+
+  /* La decisión se ve al instante y se guarda por detrás: con mala señal no hay que esperar entre un reporte y otro. */
+  _revAplicar(ids, estado, motivo) {
+    const antes = [], r = id => this._reportesAdmin.find(x => String(x.id) === id);
+    ids.forEach(id => { const x = r(id); if (!x) return; antes.push({ id, consecutivo: x.consecutivo, revision: x.revision }); this._revEncolar(x, estado, motivo); });
+    this._revDeshacer = { antes, texto: antes.length === 1 ? (antes[0].consecutivo || 'El reporte') + (estado === 'VALIDO' ? ' quedó válido.' : estado === 'PENDIENTE' ? ' quedó sin revisar.' : ' quedó como no válido.') : antes.length + ' reportes quedaron válidos.' };
+    this._revEnviar();
+  },
+
+  _revEncolar(x, estado, motivo) {
+    x.revision = estado === 'PENDIENTE' ? null : { estado, motivo, por: '', cambio: false };
+    this._revCola = this._revCola.filter(c => c.id !== String(x.id)).concat({ id: String(x.id), estado, motivo, huella: x.huella });
+    DB.guardarConfig('revisionCola', this._revCola).catch(() => {});
+  },
+
+  _revHtmlDeshacer() { return this._revDeshacer ? '<div class="rev-deshacer"><span>' + app._esc(this._revDeshacer.texto) + '</span><button type="button" onclick="app._revVolverAtras()">Deshacer</button></div>' : ''; },
+
+  _revVolverAtras() {
+    const d = this._revDeshacer; if (!d) return;
+    this._revDeshacer = null;
+    d.antes.forEach(a => { const x = this._reportesAdmin.find(r => String(r.id) === a.id), v = a.revision; if (!x) return; this._revEncolar(x, v && !v.cambio ? v.estado : 'PENDIENTE', v && !v.cambio ? v.motivo : ''); });
+    if (d.antes.length === 1) this._revUno = d.antes[0].id;
+    this._revPintar(); this._revEnviar();
+  },
+
+  _revCola: [],
+  async _revEnviar() {
+    if (this._revEnviando) return;
+    this._revEnviando = true; this._revError = '';
+    try {
+      while (this._revCola.length) {
+        this._revPintarGuardado();
+        const lote = this._revCola.slice(0, 100), d = await this._pedir({ accion: 'revisarReportes', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '', decisiones: lote }, 60000);
+        if (!d.ok) throw new Error(d.error || 'el servidor no respondió');
+        this._revCola = this._revCola.filter(c => !lote.includes(c));   // si cambió de opinión mientras tanto, esa decisión sigue en la cola
+        DB.guardarConfig('revisionCola', this._revCola).catch(() => {});
+        const g = d.guardados || {}, lista = this._reportesAdmin || [];
+        Object.keys(g).forEach(id => { const x = lista.find(r => String(r.id) === id); if (x && x.revision && !this._revCola.some(c => c.id === id)) x.revision = g[id].estado === 'PENDIENTE' ? null : g[id]; });
+        const mal = (d.cambiaron || []).concat(d.faltan || []);
+        if (mal.length) { mal.forEach(id => { const x = lista.find(r => String(r.id) === id); if (x) x.revision = null; }); this.toast((mal.length === 1 ? 'Un reporte cambió' : mal.length + ' reportes cambiaron') + ' mientras revisaba: se cargan de nuevo', 'error'); await this.cargarReportesAdmin(); }
+      }
+    } catch (e) { this._revError = /fetch|abort|network/i.test(e.message + e.name) ? 'no hay señal' : e.message; }
+    this._revEnviando = false; this._revPintarGuardado();
+  },
+
+  _revPintarGuardado() {
+    const el = document.getElementById('revGuardado'), n = this._revCola.length; if (!el) return;
+    el.innerHTML = this._revError && n ? '<b>Sin guardar: ' + n + '</b> (' + app._esc(this._revError) + '). Quedan en este teléfono. <button type="button" class="btn-linea" onclick="app._revEnviar()">Guardar ahora</button>' : n ? 'Guardando ' + n + '…' : 'Todo guardado.';
+  },
+
+  async _revRecuperar() {
+    if (this._revCola.length) return this._revEnviar();
+    let c = []; try { c = await DB.obtenerConfig('revisionCola') || []; } catch (e) {}
+    if (!c.length) return;
+    this._revCola = c;
+    c.forEach(d => { const x = (this._reportesAdmin || []).find(r => String(r.id) === d.id); if (x) x.revision = d.estado === 'PENDIENTE' ? null : { estado: d.estado, motivo: d.motivo, por: '', cambio: false }; });
+    this._revEnviar();
+  },
+
+  _revFilas() {
+    const l = this._reportesAdmin.filter(r => this._mesDeReporte(r) === this._revMes).sort((a, b) => this._msDe(a.fechaLlamada) - this._msDe(b.fechaLlamada)), v = l.filter(r => this._estadoRevision(r) === 'VALIDO'), por = {};
+    v.forEach(r => [...new Set(r.bonif || [])].forEach(n => { const k = this._normFuerte(n), x = por[k] = por[k] || { n, c: [] }; if (!x.c.includes(r.consecutivo)) x.c.push(r.consecutivo); }));
+    return { validos: v, no: l.filter(r => this._estadoRevision(r) === 'NO_VALIDO'), faltan: l.filter(r => !this._estadoRevision(r)), gente: Object.values(por).sort((a, b) => b.c.length - a.c.length || a.n.localeCompare(b.n)) };
+  },
+
+  _revPlanilla() {
+    const f = this._revFilas(), e = v => app._esc(v), fila = (r, i, x) => '<tr><td>' + (i + 1) + '</td><td>' + e(r.consecutivo) + '</td><td>' + e(this._revCuando(r)) + '</td><td>' + e((r.clasificacion || []).join(', ')) + '</td><td>' + e([r.direccion, r.barrio].filter(Boolean).join(', ')) + '</td><td>' + e(x) + '</td></tr>';
+    const w = window.open('', '_blank', 'width=900,height=1200');
+    if (!w) { this.toast('El navegador bloqueó la ventana. Permita ventanas emergentes e intente otra vez.', 'error'); return; }
+    try { w.opener = null; } catch (err) {}
+    w.document.write(this._docEnvolver({ css: '.doc-contenido table{width:100%!important}', titulo: 'Planilla ' + this._mesTexto(this._revMes), documento: 'Planilla de emergencias válidas para la bonificación', rotulo: 'Mes', numero: this._mesTexto(this._revMes),
+      intro: f.validos.length + ' emergencias válidas, ' + f.no.length + ' no válidas' + (f.faltan.length ? ' y ' + f.faltan.length + ' SIN REVISAR: esta planilla todavía no es definitiva.' : '.'),
+      cuerpo: '<h2 class="sec">Emergencias válidas por bombero</h2><table><tr><th>#</th><th>Bombero</th><th>Emergencias</th><th>Reportes</th></tr>' + (f.gente.map((g, i) => '<tr><td>' + (i + 1) + '</td><td>' + e(g.n) + '</td><td>' + g.c.length + '</td><td>' + e(g.c.join(', ')) + '</td></tr>').join('') || '<tr><td colspan="4">Ninguna</td></tr>') + '</table>'
+        + '<h2 class="sec">Reportes válidos (' + f.validos.length + ')</h2><table><tr><th>#</th><th>Reporte</th><th>Fecha</th><th>Tipo</th><th>Lugar</th><th>Bomberos</th></tr>' + f.validos.map((r, i) => fila(r, i, (r.bonif || []).join(', '))).join('') + '</table>'
+        + (f.no.length ? '<h2 class="sec">No válidos (' + f.no.length + ')</h2><table><tr><th>#</th><th>Reporte</th><th>Fecha</th><th>Tipo</th><th>Lugar</th><th>Motivo</th></tr>' + f.no.map((r, i) => fila(r, i, r.revision.motivo)).join('') + '</table>' : '')
+        + (f.faltan.length ? '<h2 class="sec">Sin revisar (' + f.faltan.length + ')</h2><p>' + e(f.faltan.map(r => r.consecutivo).join(', ')) + '</p>' : '')
+        + '<div style="margin-top:42pt;width:240pt;border-top:.8pt solid #333;padding-top:4pt;break-inside:avoid;">Comandante: firma y nombre</div>' }));
+    w.document.close(); this._imprimirCuandoCarguenImagenes(w, 10000);
+  },
+
+  _revCsv() {
+    const f = this._revFilas(), celda = v => { let s = String(v == null ? '' : v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+    const filas = [['Reporte', 'Fecha', 'Tipo', 'Lugar', 'Bomberos', 'Estado', 'Motivo', 'Revisó']].concat([].concat(f.validos, f.no, f.faltan).map(r => { const s = this._estadoRevision(r); return [r.consecutivo, String(this._isoADatetimeLocal(r.fechaLlamada) || '').replace('T', ' '), (r.clasificacion || []).join(', '), [r.direccion, r.barrio].filter(Boolean).join(', '), (r.bonif || []).join(', '), s === 'VALIDO' ? 'Válido' : s ? 'No válido' : 'Sin revisar', s ? r.revision.motivo : '', s ? r.revision.por : '']; }),
+      [[], ['Bombero', 'Emergencias válidas']], f.gente.map(g => [g.n, g.c.length]));
+    const url = URL.createObjectURL(new Blob(['\ufeff' + filas.map(x => x.map(celda).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' })), a = document.createElement('a');
+    a.href = url; a.download = 'revision_' + (this._revMes || 'sin_fecha') + '.csv'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
+  },
+
   renderizarListaAdmin(filtro = '') {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont || !this._reportesAdmin) return;
-    const f = filtro.toLowerCase();
+    const f = this._normFuerte(filtro), ver = this._adminVer || 40;
     const pares = this._marcarRepetidos(this._reportesAdmin);
     const reportes = this._reportesAdmin
-      .filter(r => !f || (r.consecutivo + ' ' + (r.operadorEmail || '') + ' ' + (r.direccion || '')).toLowerCase().includes(f))
+      .filter(r => !f || this._normFuerte([r.consecutivo, r.operador, r.operadorEmail, r.direccion, r.barrio, (r.clasificacion || []).join(' '), (r.bonif || r.participantes || []).join(' '), this._revCuando(r), String(r.fechaLlamada).slice(0, 10)].join(' ')).includes(f))
       .sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || ''));
     const enParejas = m => this._parejasRepetidas([...m.keys()].sort((a, b) => (b.consecutivo || '').localeCompare(a.consecutivo || '')), m);
     const parejas = enParejas(pares), quiza = enParejas(this._marcarRepetidos(this._reportesAdmin, '_quizaRepetidos'));
@@ -5843,13 +6150,12 @@ const app = {
       return;
     }
 
-    cont.innerHTML = reportes.map(r => `
+    cont.innerHTML = reportes.slice(0, ver).map(r => `
       <div class="reporte-card" style="margin-bottom:10px;padding:12px;border-left:4px solid var(--rojo);background:#fff;border-radius:6px;">
         <div style="font-weight:bold;color:var(--rojo);font-size:15px;">${app._esc(r.consecutivo || '(sin consecutivo)')}</div>
         <div style="font-size:13px;color:#333;margin-top:2px;">${app._esc(r.direccion || 'Sin dirección')}</div>
-        <div style="font-size:11px;color:#888;margin-top:4px;">
-          ${app._esc(r.operadorEmail || '')} · ${app._esc((r.clasificacion || []).join(', ') || 'Sin clasificar')}
-        </div>
+        <div style="font-size:13px;color:#4a5560;margin-top:4px;line-height:1.4;">${app._esc(this._revCuando(r))}<br>${app._esc((r.clasificacion || []).join(', ') || 'Sin clasificar')}<br>${app._esc((r.bonif || r.participantes || []).join(', ') || 'Sin bomberos')}<br>Lo llenó: ${app._esc(r.operador || '')} ${app._esc(r.operadorEmail || '')}</div>
+        ${this._estadoRevision(r) ? '<i class="rev-estado' + (r.revision.estado === 'VALIDO' ? '">Válido' : ' no">No válido: ' + app._esc(r.revision.motivo)) + '</i>' : ''}
         ${pares.has(r) ? this._htmlRepetido(r, pares.get(r)) : ''}
         <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
           <button data-id="${app._esc(r.id)}" onclick="app.verReporteAdmin(this.dataset.id)"
@@ -5870,7 +6176,7 @@ const app = {
           </button>
         </div>
       </div>
-    `).join('');
+    `).join('') + (reportes.length > ver ? '<button type="button" class="btn-linea" onclick="app._adminVer+=40;app.renderizarListaAdmin(document.getElementById(\'filtroAdmin\').value)">Ver anteriores (' + (reportes.length - ver) + ')</button>' : '');
   },
 
   async eliminarReporteAdmin(id, consecutivo) {
@@ -5925,7 +6231,7 @@ const app = {
   },
 
   filtrarAdmin() {
-    const f = document.getElementById('filtroAdmin');
+    const f = document.getElementById('filtroAdmin'); this._adminVer = 40;
     this.renderizarListaAdmin(f ? f.value : '');
   },
 
@@ -5981,6 +6287,7 @@ const app = {
     document.getElementById('listaReportesAdminWrap').style.display = 'block';
     this._animarEntrada(document.getElementById('listaReportesAdminWrap'));   // v6.11
     this._reporteAdminViendo = null;
+    if (this._revAbierta) document.getElementById('revisionCaja').scrollIntoView({ block: 'start' });
   },
 
   // Renderiza el HTML de detalle de un reporte (read-only) — incluye todas
@@ -6285,7 +6592,11 @@ const app = {
 
     // Descargar reporte completo (con fotos+firmas) para poder editar TODO
     this.toast('Cargando reporte completo para editar...', 'info');
-    const r = (await this._descargarReporteCompletoAdmin(idReporte)) || rBase;
+    const r = await this._descargarReporteCompletoAdmin(idReporte);
+    // Con la copia de la lista (sin vehículos, personal ni víctimas) se guardaba el reporte incompleto encima del bueno.
+    if (!r) { this.toast('No se pudo traer el reporte completo. Revise la señal e intente otra vez.', 'error'); return; }
+    this._soltarEdicion();
+    this._adminMedios = { fotos: (r.fotos || []).filter(Boolean), firmas: Object.assign({}, r.firmas) };
 
     // === MODO EDICIÓN ADMIN ===
     // Reusamos el formulario principal (las 14 secciones) en lugar de
@@ -6366,9 +6677,7 @@ const app = {
   async cancelarEdicionAdminCompleta() {
     const ok = await this.confirmar('Cancelar edición', '¿Cancelar la edición? Los cambios no guardados se perderán.');
     if (!ok) return;
-    this._modoEdicionAdmin = false;
-    this._reporteAdminEditando = null;
-    this._aplicarUIEdicionAdmin(false);
+    this._dejarEdicionAdmin();
     // Volver al panel admin
     this.irA('pantallaPanelAdmin');
   },
@@ -6397,20 +6706,13 @@ const app = {
     // v6.77: fuego en vegetación mal clasificado o sin área → confirmar antes de guardar
     try { if (!(await this._confirmarAvisosVegetacion(r))) return; } catch (eV2) { /* nunca rompe el guardado */ }
 
-    // Aviso: las fotos NO se actualizan desde el editor admin
-    // (las fotos del Sheet/Drive se mantienen intactas; este editor edita
-    // solo campos de texto, datos numéricos y listas de recursos/víctimas).
-    const fotosOriginal = (this._reporteAdminEditando.fotos || []).filter(Boolean);
-    const fotosActual = (r.fotos || []).filter(Boolean);
-    const fotosCambiadas =
-      fotosOriginal.length !== fotosActual.length ||
-      fotosActual.some((f, i) => f !== fotosOriginal[i]);
-    if (fotosCambiadas) {
-      const ok = await this.confirmar('⚠️ Cambios en las fotos detectados',
-        'El editor admin NO sube fotos nuevas al servidor. Las fotos que ya tenía el reporte en Drive se mantienen igual. Si necesitas cambiar fotos, pídele al bombero original que abra el reporte desde su dispositivo (dentro de 24h) o elimínalo y créalo de nuevo. ¿Continuar y guardar el resto de cambios?'
-      );
-      if (!ok) return;
-    }
+    // Las fotos y firmas nuevas se suben; las que se quitan aquí no se borran de la carpeta.
+    const antes = this._adminMedios || { fotos: [], firmas: {} }, f = r.firmas || {};
+    const fotosNuevas = (r.fotos || []).filter(x => /^data:/.test(x) && !antes.fotos.includes(x));
+    const firmasNuevas = {};
+    ['afectado', 'comandante'].forEach(k => { if (/^data:/.test(f[k] || '') && f[k] !== antes.firmas[k]) firmasNuevas[k] = f[k]; });
+    const quitadas = antes.fotos.filter(x => !(r.fotos || []).includes(x)).length;
+    if (quitadas && !(await this.confirmar('Fotos quitadas', (quitadas === 1 ? 'Quitó una foto' : 'Quitó ' + quitadas + ' fotos') + ' de la pantalla, pero en el reporte siguen guardadas: desde aquí no se borran. ¿Guardar los demás cambios?'))) return;
 
     // Si cambió el consecutivo, hacer cambio aparte
     const consecForm = (document.getElementById('admin_consecutivo')?.value || r.consecutivo || '').trim();
@@ -6455,6 +6757,8 @@ const app = {
       causaProbable: r.causaProbable || '',
       evidencias: r.evidencias || '',
       causaConfirmada: r.causaConfirmada || '',
+      observacionesMando: r.observacionesMando || '',
+      comandanteIncidente: r.comandanteIncidente || '',
       observaciones: r.observaciones || '',
       recomendaciones: r.recomendaciones || '',
       comandanteNombre: r.comandanteNombre || '',
@@ -6483,6 +6787,7 @@ const app = {
             adminPassword: this._adminPwdSession || '',
             idReporte: idOrig,
             cambios: cambios,
+            auxCompletos: true, fotosNuevas, firmasNuevas,
             recursos: r.recursos || [],
             victimas: r.victimas || [],
             organizaciones: r.organizaciones || []
@@ -6525,10 +6830,10 @@ const app = {
         } catch (e) { /* no bloquear por esto */ }
       }
 
-      this.toast('✅ Reporte actualizado correctamente', 'exito');
-      this._modoEdicionAdmin = false;
-      this._reporteAdminEditando = null;
-      this._aplicarUIEdicionAdmin(false);
+      const sinSubir = fotosNuevas.length ? (data.fotosSubidas === undefined ? fotosNuevas.length : data.fotosFaltaron || 0) : 0;
+      if (sinSubir) this.toast('Los datos quedaron guardados, pero ' + (sinSubir === 1 ? 'una foto no se pudo subir' : sinSubir + ' fotos no se pudieron subir') + '. Agréguela otra vez.', 'error');
+      else this.toast('✅ Reporte actualizado correctamente', 'exito');
+      this._dejarEdicionAdmin();
       this.irA('pantallaPanelAdmin');
       try { await this.cargarReportesAdmin(); } catch (e) { /* lista se actualiza en próxima carga */ }
     } catch (e) {
@@ -7472,7 +7777,7 @@ const app = {
 
   _copiarCampoRUE(btn) {
     const txt = btn.getAttribute('data-copiar') || '';
-    const listo = () => { const o = btn.textContent; btn.textContent = '<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m5 12 4 4L19 6"/></svg> Copiado'; setTimeout(() => { btn.textContent = o; }, 1200); };
+    const listo = () => { const o = btn.textContent; btn.textContent = 'Copiado'; setTimeout(() => { btn.textContent = o; }, 1200); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(txt).then(listo).catch(() => this.toast('No se pudo copiar', 'error'));
     } else {
@@ -7558,19 +7863,41 @@ const app = {
       if (!silencioso) this.toast('Configure la URL del backend primero', 'error');
       return;
     }
-    const reportes = await DB.listarReportes();
-    const pendientes = reportes.filter(r => r.estado === 'pendiente');
+    if (this._subiendoPendientes) {
+      if (!silencioso) this.toast('Ya se están enviando. Espere un momento.', 'info');
+      return this._subiendoPendientes;
+    }
+    this._subiendoPendientes = this._subirPendientes(silencioso);
+    try { await this._subiendoPendientes; } finally { this._subiendoPendientes = null; }
+  },
+
+  async _subirPendientes(silencioso) {
+    const pendientes = (await DB.listarReportes()).filter(r => r.estado === 'pendiente');
     if (pendientes.length === 0) {
       if (!silencioso) this.toast('No hay reportes pendientes', 'exito');
       return;
     }
     let exitos = 0;
-    for (const r of pendientes) {
-      const ok = await this.sincronizarReporte(r);
-      if (ok) exitos++;
+    this._rechazoEnvio = '';
+    for (const p of pendientes) {
+      const r = await DB.obtenerReporte(p.id);   // mientras se subían los anteriores pudo cambiar
+      if (r && r.estado === 'pendiente' && await this.sincronizarReporte(r, true)) exitos++;
     }
-    this.toast(`${exitos} de ${pendientes.length} reportes sincronizados`, exitos === pendientes.length ? 'exito' : 'error');
+    const n = pendientes.length, todos = exitos === n;
+    if (exitos || !silencioso) {
+      this.toast(todos ? (n === 1 ? 'Se envió el reporte pendiente' : 'Se enviaron los ' + n + ' reportes pendientes')
+        : (exitos ? 'Se enviaron ' + exitos + ' de ' + n + '. ' : 'No se pudo enviar. ') + (this._rechazoEnvio ? 'El servidor respondió: ' + this._rechazoEnvio + '. ' : '') + 'Lo que falta sigue guardado en este teléfono y se reintenta solo.', todos ? 'exito' : 'error');
+    }
     this.actualizarHome();
+  },
+
+  /* Con señal débil el teléfono no avisa que "volvió" la red. Se reintenta al regresar a la app y cada tres minutos;
+     si no hay nada pendiente, no se conecta. */
+  _reintentarSolo() {
+    if (!navigator.onLine || !this.usuario || document.hidden || Date.now() - (this._ultimoReintento || 0) < 60000) return;
+    this._ultimoReintento = Date.now();
+    this.sincronizarPendientes(true).catch(() => {});
+    this.sincronizarEDANPendientes(true).catch(() => {});
   },
 
   async reintentarEnvio(btn) {
@@ -7587,7 +7914,7 @@ const app = {
   },
 
   // ==================== DETALLE ====================
-  async verDetalle(id) {
+  async verDetalle(id, sinIr) {
     const r = await DB.obtenerReporte(id);
     if (!r) return;
     this.reporteActual = r;
@@ -7632,6 +7959,7 @@ const app = {
       </div>
     `;
 
+    this._avisosDetalle(r, cont);
     document.getElementById('btnReintentarEnvio').style.display =
       r.estado === 'pendiente' ? 'inline-flex' : 'none';
 
@@ -7641,11 +7969,11 @@ const app = {
     // administrador (desde el Panel Admin) puede modificarlo.
     const btnEdit = document.getElementById('btnEditarDetalle');
     const btnDel  = document.getElementById('btnEliminarDetalle');
-    const puede = this.puedeEditarReporte(r);
+    const puede = r.estado === 'eliminado' ? { permitido: true } : this.puedeEditarReporte(r);
 
     if (btnEdit && btnDel) {
       if (puede.permitido) {
-        btnEdit.style.display = '';
+        btnEdit.style.display = r.estado === 'eliminado' ? 'none' : '';
         btnDel.style.display = '';
         btnEdit.disabled = false;
         btnDel.disabled = false;
@@ -7681,7 +8009,18 @@ const app = {
       cont.insertBefore(banner, cont.firstChild);
     }
 
+    if (sinIr) return;
     this.irA('pantallaDetalle');
+    this._refrescarAbierto(r).catch(() => {});
+  },
+
+  // Lo que la persona debe saber antes de tocar los botones del detalle.
+  _avisosDetalle(r, cont) {
+    const avisos = [], n = (r.numFotos || 0) - (r.fotos || []).length;
+    if (r.estado === 'eliminado') avisos.push('El administrador eliminó este reporte del sistema. Aquí queda solo la copia de este teléfono: con Eliminar la quita.');
+    else if (r._edicion && this.puedeEditarReporte(r).permitido) avisos.push('Tiene cambios sin enviar, del ' + this._punto(this._fechaHora(r._edicion.fecha)) + ' Toque Editar para seguir.');
+    if (n > 0) avisos.push(n === 1 ? 'Hay una foto guardada en el servidor que no está en este teléfono.' : 'Hay ' + n + ' fotos guardadas en el servidor que no están en este teléfono.');
+    if (avisos.length) cont.insertAdjacentHTML('afterbegin', avisos.map(t => '<div class="aviso-ambar">' + this._esc(t) + '</div>').join(''));
   },
 
   // Política de edición: admin SIEMPRE puede; bombero solo durante las
@@ -7690,7 +8029,8 @@ const app = {
     if (this.esAdmin()) return { permitido: true, razon: 'admin' };
     if (!r || !r.fechaCreacion) return { permitido: true, razon: 'sin fecha' };
     // Los borradores siempre son editables (la restricción aplica solo a reportes enviados)
-    if (r.estado === 'borrador') return { permitido: true, razon: 'borrador' };
+    // (uno que lleva días sin señal para salir tampoco está enviado: se puede corregir antes de que suba)
+    if (!r.consecutivo && r.estado !== 'enviado') return { permitido: true, razon: 'borrador' };
     const creado = new Date(r.fechaCreacion);
     if (isNaN(creado.getTime())) return { permitido: true, razon: 'fecha inválida' };
     const horas = (Date.now() - creado.getTime()) / 36e5;
@@ -7704,37 +8044,161 @@ const app = {
     };
   },
 
-  async editarReporte() {
+  async editarReporte(btn) {
     if (!this.reporteActual) return;
     const puede = this.puedeEditarReporte(this.reporteActual);
     if (!puede.permitido) {
       this.toast(puede.razon, 'error');
       return;
     }
-    // Marcar que esta sesión del formulario es una EDICIÓN de un reporte
-    // que ya está en el servidor, para que al pulsar "Enviar" el cliente
-    // mande _actualizar:true (en lugar de pedir nuevo consecutivo).
-    this._esEdicionReporteExistente = true;
-    this._idReporteEditandoBombero = this.reporteActual.id;
-    this._consecutivoOriginalBombero = this.reporteActual.consecutivo || '';
-
-    this.cargarEnFormulario(this.reporteActual);
-    this.fotosTemp = [...(this.reporteActual.fotos || []), null, null, null, null, null, null].slice(0, 6);
-    this.irA('pantallaForm');
+    await this._conBloqueo(btn, 'Abriendo…', () => this._abrirParaCorregir(this.reporteActual));
   },
 
-  async confirmarEliminar() {
-    if (!this.reporteActual) return;
-    const puede = this.puedeEditarReporte(this.reporteActual);
+  /* Un reporte ya enviado se corrige sobre la versión del servidor: la copia del teléfono puede estar vieja o venir sin
+     vehículos ni personal, y al guardarla se borraba lo que había allá. */
+  async _abrirParaCorregir(abierto) {
+    if (this._syncEnCurso && this._syncEnCurso.has(abierto.id)) { this.toast('Este reporte se está enviando. Espere un momento y vuelva a tocar.', 'info'); return; }
+    let r = await DB.obtenerReporte(abierto.id) || abierto;
+    if (r.estado === 'enviado') {
+      const d = navigator.onLine ? await this._pedirMiReporte(r.id) : null;
+      if (d && d.ok && !d.reporte) {
+        await this._marcarEliminado(r);
+        this.toast('El administrador eliminó este reporte: ya no se puede corregir.', 'error');
+        await this.verDetalle(r.id, true);
+        return;
+      }
+      if (d && d.reporte) { r = this._unirConServidor(r, d.reporte); await DB.guardarReporte(r); }
+      if (r.recursos === undefined || (r._hidratadoServidor && !r.auxCompletos)) {
+        this.toast('Este teléfono no tiene el reporte completo. Para corregirlo sin borrar datos se necesita internet: intente otra vez cuando tenga señal.', 'error');
+        return;
+      }
+      if (!d) this.toast('Sin respuesta del servidor: se abre la copia de este teléfono.', 'info');
+    }
+    const numero = r.consecutivo || '', nuevas = r.fotosNuevas || [], fn = r.firmasNuevas || {}, f = r.firmas || {};
+    const antes = numero ? { fotos: new Set((r.fotos || []).filter(x => !nuevas.includes(x))), firmas: { afectado: fn.afectado ? '' : f.afectado, comandante: fn.comandante ? '' : f.comandante } } : null;
+    const pend = r._edicion;
+    delete r._edicion;
+    let seguir = false;
+    if (pend && pend.datos) {
+      seguir = await this._confirmarAsync('<b>Tiene cambios sin enviar de este reporte</b><br><br>Los escribió el ' + this._esc(this._punto(this._fechaHora(pend.fecha))) + ' ¿Seguir con esos cambios?', 'Seguir', 'Empezar de nuevo');
+      if (seguir) r = Object.assign({}, r, pend.datos, { estado: r.estado, consecutivo: numero, numFotos: r.numFotos, auxCompletos: r.auxCompletos, _hidratadoServidor: r._hidratadoServidor });
+      else await DB.guardarReporte(r);
+      delete r._edicion;
+    }
+    this._dejarEdicionAdmin();
+    this._soltarEdicion();
+    this.reporteActual = r;
+    // Marcar que esta sesión del formulario es una EDICIÓN de un reporte que ya está en el servidor, para que al pulsar
+    // "Enviar" el cliente mande _actualizar:true. Un borrador que nunca se envió no lo es.
+    this._esEdicionReporteExistente = !!numero;
+    this._idReporteEditandoBombero = r.id;
+    this._consecutivoOriginalBombero = numero;
+    this._edicionAparte = r.estado === 'borrador' ? '' : r.id;
+    this._mediosAntes = antes;
+    this._fotosServidor = antes ? Math.max(0, (r.numFotos || 0) - antes.fotos.size) : 0;
+
+    this.cargarEnFormulario(r);
+    this.fotosTemp = [...(r.fotos || []), null, null, null, null, null, null].slice(0, 6);
+    this._pintarFotosYa();
+    this.irA('pantallaForm');
+    this._edicionBase = seguir ? '' : this._textoEdicion(this.leerFormulario());
+  },
+
+  _soltarEdicion() {
+    this._esEdicionReporteExistente = false;
+    this._idReporteEditandoBombero = null;
+    this._consecutivoOriginalBombero = '';
+    this._edicionAparte = ''; this._edicionBase = '';
+    this._mediosAntes = null; this._fotosServidor = 0;
+    this._pintarFotosYa();
+  },
+
+  /* Apaga el editor de administrador. Al salir con Atrás quedaba encendido, y el siguiente incidente nuevo se guardaba
+     encima del reporte viejo. */
+  _dejarEdicionAdmin() {
+    if (!this._modoEdicionAdmin) return;
+    this._modoEdicionAdmin = false; this._reporteAdminEditando = null; this._reporteAdminOriginalId = null; this._adminMedios = null;
+    this._aplicarUIEdicionAdmin(false);
+  },
+
+  _textoEdicion(r) {
+    const c = Object.assign({}, r);
+    ['fechaModificacion', '_pasos', '_edicion', 'operador', 'operadorEmail', 'operadorGrado', 'operadorCC', 'operadorTel', 'totalPersonal'].forEach(k => delete c[k]);
+    c.fotos = (r.fotos || []).map(f => f.length + f.slice(-24));
+    c.firmas = ['afectado', 'comandante'].map(k => String((r.firmas || {})[k] || '').length);
+    return JSON.stringify(c);
+  },
+
+  // Corregir sin haber enviado: los cambios van aparte. El reporte sigue "Enviado" (antes pasaba a borrador y perdía el límite de 24 horas).
+  async _guardarEdicion(r) {
+    const base = await DB.obtenerReporte(r.id);
+    if (!base) return;
+    const datos = Object.assign({}, r);
+    delete datos._edicion;
+    base._edicion = { fecha: new Date().toISOString(), datos };
+    await DB.guardarReporte(base);
+  },
+
+  _formVacio() {
+    const v = id => String((document.getElementById(id) || {}).value || '').trim();
+    return !['f_narrativa', 'f_direccion', 'f_barrio', 'f_condiciones', 'f_reporta_nombre', 'f_reporta_tel', 'f_acciones', 'f_afectado_nombre'].some(v)
+      && !document.querySelector('[data-grupo="clasificacion"]:checked') && !this.fotosTemp.some(Boolean) && !this.leerRecursos().length;
+  },
+
+  // Fotos y firmas que se agregaron al corregir: son las únicas que se suben otra vez.
+  _mediosNuevos(r, previo) {
+    const a = this._mediosAntes || { fotos: new Set((previo || {}).fotos || []), firmas: (previo || {}).firmas || {} }, f = r.firmas || {};
+    const nueva = k => (/^data:/.test(f[k] || '') && f[k] !== a.firmas[k]) ? f[k] : '';
+    return { fotosNuevas: (r.fotos || []).filter(x => /^data:/.test(x) && !a.fotos.has(x)), firmasNuevas: { afectado: nueva('afectado'), comandante: nueva('comandante') } };
+  },
+
+  _pintarFotosYa() {
+    const p = document.getElementById('fotosYa'), n = this._fotosServidor || 0;
+    if (!p) return;
+    p.hidden = !n;
+    p.textContent = n ? 'Este reporte ya tiene ' + n + (n === 1 ? ' foto guardada' : ' fotos guardadas') + ' en el servidor. ' + (n < 6 ? 'Puede agregar hasta ' + (6 - n) + ' en total.' : 'No caben más.') : '';
+  },
+
+  _fechaHora(f) {
+    const d = new Date(f);
+    return isNaN(d) ? '' : this._fechaCorta(this.fechaLocalISO(d)) + ', ' + this._hora12(this.fechaLocalISO(d).slice(11, 16));
+  },
+
+  async confirmarEliminar(btn) {
+    const r = this.reporteActual;
+    if (!r) return;
+    const soloAqui = r.estado === 'eliminado' || (r.estado === 'borrador' && !r.consecutivo);
+    const puede = soloAqui ? { permitido: true } : this.puedeEditarReporte(r);
     if (!puede.permitido) {
       this.toast(puede.razon, 'error');
       return;
     }
-    const ok = await this.confirmar('Eliminar reporte', '¿Seguro que desea eliminar este reporte? Esta acción no se puede deshacer.');
+    if (this._syncEnCurso && this._syncEnCurso.has(r.id)) { this.toast('Este reporte se está enviando. Espere un momento y vuelva a tocar.', 'info'); return; }
+    if (!soloAqui && r.consecutivo && !navigator.onLine) { this.toast('Sin internet no se puede eliminar un reporte ya enviado. Intente cuando tenga señal.', 'error'); return; }
+    const ok = await this.confirmar('Eliminar reporte', r.consecutivo && !soloAqui
+      ? 'Se elimina el reporte ' + r.consecutivo + ' del sistema, con sus fotos y con la participación de los bomberos. No se puede deshacer. ¿Eliminar?'
+      : '¿Seguro que desea eliminar este reporte de este teléfono? No se puede deshacer.');
     if (!ok) return;
-    await DB.eliminarReporte(this.reporteActual.id);
-    this.toast('Reporte eliminado', 'exito');
-    this.irA('pantallaHome');
+    await this._conBloqueo(btn, 'Eliminando…', async () => {
+      if (!soloAqui && navigator.onLine) {
+        const datos = { accion: 'eliminarReporte', idReporte: r.id, email: this.usuario.email };
+        if (this.esAdmin() && !((Date.now() - new Date(r.fechaCreacion).getTime()) / 36e5 <= 24)) {   // pasadas 24 horas, solo con contraseña
+          const pwd = await this._obtenerPwdAdmin('Escriba la contraseña de administrador para eliminar este reporte');
+          if (!pwd) return;
+          datos.adminEmail = this.usuario.email; datos.adminPassword = pwd;
+        }
+        let d = null;
+        try { d = await this._pedir(datos, 60000); } catch (e) {}
+        const listo = d && (d.ok || /no encontrado|no hay reportes/i.test(d.error || ''));
+        if (!listo && (d || r.consecutivo)) {
+          this.toast(d ? 'No se eliminó: ' + (d.error || 'error desconocido') : 'No hubo respuesta del servidor. El reporte sigue ahí: intente otra vez.', 'error');
+          return;
+        }
+      }
+      await DB.eliminarReporte(r.id);
+      this.toast(soloAqui ? 'Se quitó de este teléfono' : 'Reporte eliminado', 'exito');
+      this.irA('pantallaHome');
+    });
   },
 
   // ==================== IMPRESIÓN PDF ====================
@@ -8189,10 +8653,11 @@ ${anexo}`;
 
   // ==================== UTILIDADES ====================
   toast(mensaje, tipo = '') {
-    const t = document.getElementById('toast');
-    t.textContent = mensaje;
+    const t = document.getElementById('toast'), texto = String(mensaje).replace(/<svg[\s\S]*?<\/svg>\s*/g, '');   // aquí va texto: un dibujo salía como código
+    t.textContent = texto;
     t.className = 'toast visible ' + tipo;
-    setTimeout(() => t.classList.remove('visible'), 3000);
+    clearTimeout(this._tToast);   // el reloj del aviso anterior apagaba el nuevo
+    this._tToast = setTimeout(() => t.classList.remove('visible'), Math.min(9000, Math.max(3000, texto.length * 65)));
   },
 
   // v5.64 (BUG 3): pill breve arriba de la pantalla con el verbo de la acción
@@ -8779,10 +9244,30 @@ ${anexo}`;
     this.irA('pantallaActividades');
     this._actLimpiar();
     if (previa) this._actCargar(previa);
+    this._actOfrecerRepetir(!previa);
     const pantalla = document.getElementById('pantallaActividades');
     if (pantalla.dataset.escucha === '1') return;
     pantalla.dataset.escucha = '1';
     ['input', 'change'].forEach(ev => pantalla.addEventListener(ev, () => { this._actPintarDuracion(); this._actTocada(); }));
+  },
+
+  /* Quien registra casi siempre repite el mismo grupo: se ofrece la última, sin las horas (esas hay que ponerlas). */
+  async _actOfrecerRepetir(si) {
+    const caja = document.getElementById('actRepetir'); let u = null;
+    if (!caja) return;
+    if (si) try { u = await DB.obtenerConfig('actividadUltima:' + (this.usuario || {}).email); } catch (e) {}
+    this._actUltima = u; caja.hidden = !u;
+    caja.innerHTML = !u ? '' : '<button type="button" class="btn-linea" onclick="app._actRepetir()">Usar los datos de la última: ' + this._esc([u.tipo, u.lugar, u.personal.length + (u.personal.length === 1 ? ' persona' : ' personas')].filter(Boolean).join(', ')) + '</button>';
+  },
+
+  async _actRepetir() {
+    const u = this._actUltima;
+    if (!u || (this._actividadTieneDatos() && !(await this._confirmarAsync('Se cambiará lo que ya escribió por los datos de la última actividad.', 'Cambiar', 'Dejar lo mío')))) return;
+    [['actTipo', u.tipo], ['actDescripcion', u.descripcion], ['actLugar', u.lugar]].forEach(x => { document.getElementById(x[0]).value = x[1] || ''; });
+    const m = document.querySelector('input[name="actModalidad"][value="' + (u.modalidad === 'Paga' ? 'Paga' : 'Voluntaria') + '"]'); if (m) m.checked = true;
+    this._actPersonal = u.personal.map(p => Object.assign({}, p)); this._actRecursos = (u.recursos || []).map(r => Object.assign({}, r));
+    this._actPintar(); document.getElementById('actRepetir').hidden = true;
+    this.toast('Listo. Ponga la fecha y las horas, y quite a quien no estuvo.', 'info');
   },
 
   _ACT_CAMPOS: ['actTipo', 'actDescripcion', 'actFecha', 'actLugar', 'actHoraInicio', 'actHoraFin', 'actNovedades'],
@@ -8790,6 +9275,7 @@ ${anexo}`;
 
   _actLimpiar() {
     this._actPersonal = [];
+    this._actHoras = { de: '', motivo: '' };
     this._actRecursos = [];
     this._actAtenciones = [];
     this._actIdCliente = null;   // actividad nueva = recibo de idempotencia nuevo
@@ -8808,6 +9294,10 @@ ${anexo}`;
       const el = document.getElementById(this._ACT_FOTOS[k]), f = this._actFotos[k];
       if (el) el.innerHTML = f ? '<img src="' + this._esc(f) + '" alt="" style="width:100%;height:100%;object-fit:cover;">'
         : '<span style="font-size:20px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>';
+      if (!el) return;
+      let quitar = el.parentNode.querySelector('.act-quitar-foto');
+      if (!quitar) { quitar = document.createElement('button'); quitar.type = 'button'; quitar.className = 'act-quitar-foto'; quitar.textContent = 'Quitar'; quitar.onclick = () => { this._actFotos[k] = null; this._actPintar(); }; el.after(quitar); }
+      quitar.hidden = !f; quitar.setAttribute('aria-label', 'Quitar la foto ' + (Object.keys(this._ACT_FOTOS).indexOf(k) + 1));
     });
     this._renderPersonalActividad();
     this._renderRecursosActividad();
@@ -8829,7 +9319,7 @@ ${anexo}`;
       if (!this._actividadTieneDatos()) { await DB.guardarConfig(this._actClave(), null); return true; }
       const campos = {};
       this._ACT_CAMPOS.forEach(id => { campos[id] = document.getElementById(id).value; });
-      await DB.guardarConfig(this._actClave(), { campos, idCliente: this._actIdCliente,
+      await DB.guardarConfig(this._actClave(), { campos, idCliente: this._actIdCliente, horas: this._actHoras,
         modalidad: (document.querySelector('input[name="actModalidad"]:checked') || {}).value || 'Voluntaria',
         personal: this._actPersonal, recursos: this._actRecursos, atenciones: this._actAtenciones, fotos: this._actFotos });
       return true;
@@ -8840,6 +9330,7 @@ ${anexo}`;
     this._ACT_CAMPOS.forEach(id => { document.getElementById(id).value = b.campos[id] || ''; });
     const m = document.querySelector('input[name="actModalidad"][value="' + (b.modalidad === 'Paga' ? 'Paga' : 'Voluntaria') + '"]'); if (m) m.checked = true;
     this._actPersonal = b.personal || [];
+    this._actHoras = b.horas || { de: '', motivo: '' };
     this._actRecursos = b.recursos || [];
     this._actAtenciones = b.atenciones || [];
     this._actFotos = Object.assign(this._actFotos, b.fotos);
@@ -8854,14 +9345,77 @@ ${anexo}`;
     return isNaN(d) ? 0 : (d + 1440) % 1440;
   },
 
+  /* '14:05' → '2:05 p. m.'. En 12 horas se nota el cambio de mañana por tarde, el error que sumaba 12 horas de más. */
+  _hora12(h) { const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); return x ? (x[1] % 12 || 12) + ':' + x[2] + (x[1] < 12 ? '\u00a0a.\u00a0m.' : '\u00a0p.\u00a0m.') : ''; },
+
+  _masMinutos(h, min) {
+    const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); if (!x) return '';
+    const t = ((x[1] * 60 + +x[2] + min) % 1440 + 1440) % 1440;
+    return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
+  },
+
+  /* Desde cuántos minutos hay que confirmar y decir por qué (el servidor usa el mismo límite: _horasLargas). */
+  _duraMucho(tipo, m) { return m >= (/pernotar/i.test(tipo || '') ? 900 : 720); },
+
+  _punto(t) { return /\.$/.test(t) ? t : t + '.'; },
+
+  _rangoHoras(hi, hf) { return !hi ? 'Sin hora de inicio' : !hf ? 'Desde las ' + this._hora12(hi) + ', sin hora de fin' : 'De ' + this._hora12(hi) + ' a ' + this._hora12(hf) + (hf < hi ? ' del día siguiente' : ''); },
+
+  _fechaCorta(iso) {
+    const d = new Date(String(iso || '').slice(0, 10) + 'T12:00:00');
+    return isNaN(d) ? '' : ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'][d.getDay()] + ' ' + d.getDate() + ' ' + ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'][d.getMonth()] + ' ' + d.getFullYear();
+  },
+
+  /* Horas de quien estuvo menos tiempo; '' = estuvo toda la actividad. */
+  _horasPropiasDe(p, m) { const h = Number(p.horasPropias); return h > 0 && h * 60 < m ? h : ''; },
+
+  _selTiempo(p, i, m, alCambiar) {
+    if (m < 60) return '';
+    const propia = this._horasPropiasDe(p, m), ops = [];
+    for (let t = Math.ceil(m / 30) * 30 - 30; t >= 30; t -= 30) ops.push(t / 60);
+    if (propia !== '' && !ops.includes(propia)) ops.push(propia);
+    return '<select data-i="' + i + '" aria-label="Tiempo que estuvo ' + this._esc(p.nombre || '') + '" onchange="app.' + alCambiar + '(+this.dataset.i,this.value)"><option value="">Todo el tiempo</option>'
+      + ops.sort((a, b) => b - a).map(h => '<option value="' + h + '"' + (h === propia ? ' selected' : '') + '>Solo ' + this._textoDuracion(Math.round(h * 60)) + '</option>').join('') + '</select>';
+  },
+
   _textoDuracion(m) { return [Math.floor(m / 60) ? Math.floor(m / 60) + ' h' : '', m % 60 ? m % 60 + ' min' : ''].filter(Boolean).join(' '); },
 
   _actPintarDuracion() {
     const el = document.getElementById('actDuracion');
     if (!el) return;
-    const hi = document.getElementById('actHoraInicio').value, hf = document.getElementById('actHoraFin').value, m = this._minutosActividad(hi, hf);
+    const v = id => document.getElementById(id).value, hi = v('actHoraInicio'), hf = v('actHoraFin'), m = this._minutosActividad(hi, hf);
     el.textContent = !hi ? '' : !hf ? 'Sin hora de fin no se cuentan horas a nadie.' : !m ? 'La hora de inicio y la de fin son iguales.'
-      : 'Dura ' + this._textoDuracion(m) + (hf < hi ? ' y termina al día siguiente.' : '.') + ' Se cuentan a cada persona.';
+      : 'Dura ' + this._textoDuracion(m) + '. ' + this._punto(this._rangoHoras(hi, hf));
+    document.querySelectorAll('#actCuanto button').forEach(b => b.setAttribute('aria-pressed', String(!!hi && m === b.dataset.h * 60)));
+    this._actPintarLargas(hi, hf, m, v('actTipo'));
+    if (m !== this._actMin) { this._actMin = m; this._renderPersonalActividad(); }
+  },
+
+  /* Tantas horas casi siempre son un a. m. por p. m.: se ofrece la corrección de un toque y, si sí fueron, se pide el motivo. */
+  _actPintarLargas(hi, hf, m, tipo) {
+    const caja = document.getElementById('actLargas'), larga = this._duraMucho(tipo, m), si = larga && this._actHoras.de === hi + hf;
+    const clave = larga ? [hi, hf, si].join() : '';
+    if (!caja || caja.dataset.clave === clave) return;   // no se repinta mientras escribe el motivo
+    caja.dataset.clave = clave; caja.hidden = !larga;
+    const dur = this._textoDuracion(m);
+    caja.innerHTML = !larga ? '' : '<p><b>¿Fueron ' + dur + '?</b> Es mucho tiempo. Revise si puso mañana en vez de tarde.</p>'
+      + (m > 720 ? '<button type="button" class="btn-linea" data-fin="' + this._masMinutos(hf, 720) + '" onclick="app._actTermino(this.dataset.fin)">Terminó a las ' + this._hora12(this._masMinutos(hf, 720)) + ' (' + this._textoDuracion(m - 720) + ')</button>' : '')
+      + '<button type="button" class="btn-linea" aria-pressed="' + si + '" onclick="app._actSiFueron()">Sí, fueron ' + dur + '</button>'
+      + (si ? '<label for="actHorasMotivo">¿Por qué tantas horas? *</label><input type="text" id="actHorasMotivo" maxlength="200" placeholder="Ej: apoyo toda la noche en el puerto" value="' + this._esc(this._actHoras.motivo) + '" oninput="app._actHoras.motivo=this.value"><p style="margin:8px 0 0">Un administrador las revisa antes de sumarlas.</p>' : '');
+  },
+
+  _actTermino(fin) { document.getElementById('actHoraFin').value = fin; this._actPintarDuracion(); this._actTocada(); },
+
+  _actSiFueron() {
+    this._actHoras = { de: document.getElementById('actHoraInicio').value + document.getElementById('actHoraFin').value, motivo: this._actHoras.motivo };
+    this._actPintarDuracion(); this._actTocada();
+    const el = document.getElementById('actHorasMotivo'); if (el) el.focus();
+  },
+
+  _actDuro(horas) {
+    const hi = document.getElementById('actHoraInicio');
+    if (!hi.value) { this.toast('Ponga primero la hora de inicio', 'error'); hi.focus(); return; }
+    this._actTermino(this._masMinutos(hi.value, horas * 60));
   },
 
   /* Pura. Lo que conviene revisar antes de guardar; no impide guardar. */
@@ -8869,8 +9423,8 @@ ${anexo}`;
     const a = [], m = this._minutosActividad(d.hi, d.hf);
     if (!d.hf) a.push('No puso la hora de fin: quedará con 0 horas para todas las personas.');
     else if (!m) a.push('La hora de inicio y la de fin son iguales: quedará con 0 horas.');
+    else if (this._duraMucho(d.tipo, m)) { if (!d.motivo) a.push('Serían ' + this._textoDuracion(m) + '. Revise las horas.'); }
     else if (d.hf < d.hi && d.tipo !== 'Pernotar') a.push('La hora de fin es menor que la de inicio: se contarán ' + this._textoDuracion(m) + ', hasta el día siguiente.');
-    else if (m > 960) a.push('Serían ' + this._textoDuracion(m) + '. Revise las horas.');
     if (d.fecha > d.hoy) a.push('La fecha todavía no ha llegado.');
     if (!d.personal.some(p => p.esEncargado)) a.push('No marcó encargado: quedará ' + d.usuario + '.');
     d.atenciones.forEach((t, i) => {
@@ -8882,6 +9436,7 @@ ${anexo}`;
 
   _actFotos: { inicio: null, medio: null, fin: null, f4: null, f5: null, f6: null },
   _actPersonal: [],
+  _actHoras: { de: '', motivo: '' },
   _actRecursos: [],
   _actAtenciones: [],
 
@@ -8897,11 +9452,9 @@ ${anexo}`;
       const dataUrl = await this.comprimirImagen(file, 1280, 0.7);
       this._actFotos[tipo] = dataUrl;
       this._actTocada();
-      if (prev) prev.innerHTML = `<img src="${dataUrl}" style="width:100%;height:100%;object-fit:cover;">`;
-    } catch (e) {
-      if (prev) prev.innerHTML = '<span style="font-size:11px;color:#c00;">Error</span>';
-      this.toast('No se pudo procesar la foto', 'error');
-    }
+    } catch (e) { this.toast('No se pudo procesar la foto', 'error'); }
+    input.value = '';   // para poder elegir otra vez la misma
+    this._actPintar();
   },
 
   // ═══ v6.42: ATENCIONES MÚLTIPLES dentro de una actividad ═══
@@ -9079,16 +9632,49 @@ ${anexo}`;
 
   _renderPersonalActividad() {
     this._actTocada();
-    const cont = document.getElementById('actPersonalLista');
+    const cont = document.getElementById('actPersonalLista'), min = this._actMin || 0;
     if (!this._actPersonal.length) { cont.innerHTML = '<div class="empty-state empty-compact" style="color:#666;font-size:13px;text-align:center;padding:10px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-personnel" xlink:href="#empty-personnel" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin personal aún</div>'; return; }
-    cont.innerHTML = '<p class="act-cuenta">' + this._actPersonal.length + (this._actPersonal.length === 1 ? ' persona' : ' personas') + '. Marque quién estuvo encargado.</p>'
-      + this._actPersonal.map((p, i) => {
-        const enc = !!p.esEncargado, nombre = app._esc(p.nombre || '(sin nombre)');
-        return '<div class="act-persona"><div><strong>' + nombre + '</strong>' + (p.esNuevo ? ' <small>Persona nueva</small>' : '')
-          + '<small>CC: ' + app._esc(p.cedula || '-') + (p.rango ? ' | ' + app._esc(p.rango) : '') + '</small></div>'
-          + '<button type="button" data-i="' + i + '" aria-pressed="' + enc + '" aria-label="' + nombre + ': encargado" onclick="app._toggleEncargado(+this.dataset.i)">' + (enc ? '★ Encargado' : 'Encargado') + '</button>'
-          + '<button type="button" class="quitar" data-i="' + i + '" aria-label="Quitar a ' + nombre + '" onclick="app._quitarPersonalActividad(+this.dataset.i)">Quitar</button></div>';
-      }).join('');
+    cont.innerHTML = '<p class="act-cuenta">' + this._actPersonal.length + (this._actPersonal.length === 1 ? ' persona' : ' personas') + '. Marque quién estuvo encargado' + (min < 60 ? '' : ' y, si alguien estuvo menos tiempo, cuánto') + '.</p>'
+      + this._actPersonal.map((p, i) => this._filaPersona(p, i, min, '_toggleEncargado', '_actTiempo', '_quitarPersonalActividad')).join('');
+  },
+
+  _filaPersona(p, i, min, encargar, tiempo, quitar) {
+    const enc = !!p.esEncargado, nombre = app._esc(p.nombre || '(sin nombre)');
+    return '<div class="act-persona"><div><strong>' + nombre + '</strong>' + (p.esNuevo ? ' <small>Persona nueva</small>' : '')
+      + '<small>CC: ' + app._esc(p.cedula || '-') + (p.rango ? ' | ' + app._esc(p.rango) : '') + '</small></div>'
+      + '<button type="button" data-i="' + i + '" aria-pressed="' + enc + '" aria-label="' + nombre + ': encargado" onclick="app.' + encargar + '(+this.dataset.i)">' + (enc ? '★ Encargado' : 'Encargado') + '</button>' + this._selTiempo(p, i, min, tiempo)
+      + '<button type="button" class="quitar" data-i="' + i + '" aria-label="Quitar a ' + nombre + '" onclick="app.' + quitar + '(+this.dataset.i)">Quitar</button></div>';
+  },
+
+  _actTiempo(i, v) { this._actPersonal[i].horasPropias = v === '' ? '' : +v; this._actTocada(); },
+
+  /* Marcar varias personas de una vez. Devuelve las elegidas, o [] si cancela. */
+  async _elegirPersonas(yaEstan) {
+    let base = [];
+    try { base = (await this._pedir({ accion: 'listarTodoPersonal' }, 15000)).personal || []; } catch (e) {}
+    if (!base.length) base = this._rosterVigente().map(nombre => ({ nombre, cedula: '', rango: '', telefono: '' }));   // sin señal: el servidor completa la cédula
+    return new Promise(listo => {
+      const modal = document.createElement('div');
+      modal.className = 'cbvi-modal-js elegir-varias';
+      modal.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Elegir personas"><h3>¿Quiénes estuvieron?</h3><input type="search" placeholder="Buscar por nombre" aria-label="Buscar por nombre"><div class="lista">'
+        + base.map((p, i) => { const ya = yaEstan.some(x => this._mismaPersona(x, p)); return '<label data-n="' + this._esc(this._normFuerte(p.nombre)) + '"><input type="checkbox" value="' + i + '"' + (ya ? ' checked disabled' : '') + '> ' + this._esc(p.nombre) + (ya ? ' (ya está)' : '') + '</label>'; }).join('')
+        + '</div><button type="button" class="btn-linea lleno" data-ok>Agregar</button><button type="button" class="btn-linea" data-no>Cancelar</button></div>';
+      document.body.appendChild(modal);
+      const marcadas = () => [...modal.querySelectorAll('.lista input:checked:not(:disabled)')], ok = modal.querySelector('[data-ok]');
+      const fin = r => { this._cerrarModalJS(modal); listo(r); };
+      modal.addEventListener('change', () => { const n = marcadas().length; ok.textContent = n ? 'Agregar ' + n : 'Agregar'; });
+      modal.querySelector('[type=search]').oninput = e => { const q = this._normFuerte(e.target.value); modal.querySelectorAll('.lista label').forEach(l => { l.hidden = !!q && !l.dataset.n.includes(q); }); };
+      ok.onclick = () => fin(marcadas().map(c => base[c.value]));
+      modal.querySelector('[data-no]').onclick = () => fin([]);
+    });
+  },
+
+  async _actElegirVarias(btn) {
+    await this._conBloqueo(btn, 'Abriendo la lista...', async () => {
+      const nuevas = await this._elegirPersonas(this._actPersonal);
+      nuevas.forEach(p => { if (!this._actPersonal.some(x => this._mismaPersona(x, p))) this._actPersonal.push(Object.assign({}, p)); });
+      if (nuevas.length) this._renderPersonalActividad();
+    });
   },
 
   _toggleEncargado(idx) {
@@ -9122,7 +9708,7 @@ ${anexo}`;
     const tipo = (elTipo && elTipo.value || '').trim();
     if (!tipo) { this.toast('Elige el tipo de vehículo', 'error'); return; }
     const codigo = (elCod && elCod.value || '').trim();
-    const responsable = (elResp && elResp.value || '').toUpperCase().trim();
+    const escrito = (elResp && elResp.value || '').toUpperCase().trim(), responsable = this._nombreDeBase(escrito) || escrito;
     // La cédula sale del autocompletado (data-ced). Si el nombre se escribió a
     // mano queda vacía, igual que antes: es un dato mejor cuando está, nunca un
     // requisito (un maquinista de apoyo puede no estar en la base).
@@ -9188,9 +9774,11 @@ ${anexo}`;
       try { d = await this._pedir(payload); }
       catch (e) { return { ok: false, titulo: 'No hubo respuesta', texto: [sigue, 'Toque Registrar otra vez con mejor señal. Si ya había llegado, no se repite.'] }; }
       if (d.parecida) return { sinAviso: true, parecida: d.parecida };
+      if (d.cruces) return { sinAviso: true, cruces: d.cruces };
       if (!d.ok) return { ok: false, titulo: 'El servidor no la aceptó', texto: [d.error || 'Error desconocido', sigue] };
-      const f = d._diagFotos || {}, perdidas = ['inicio', 'medio', 'fin', 'f4', 'f5', 'f6'].filter(k => f.recibidas && f.recibidas[k] && !(f.subidas || {})[k]).length;
-      return { ok: true, titulo: 'Actividad registrada', texto: [perdidas ? '⚠️ ' + perdidas + (perdidas === 1 ? ' foto no se pudo' : ' fotos no se pudieron') + ' guardar. Avísele al administrador.' : ''] };
+      const f = d._diagFotos || {}, perdidas = ['inicio', 'medio', 'fin', 'f4', 'f5', 'f6'].filter(k => f.recibidas && f.recibidas[k] && !(f.subidas || {})[k]).length + (Number(d.fotosAtencionFaltaron) || 0);
+      const dura = this._textoDuracion(Math.round((Number(d.duracion) || 0) * 60));
+      return { ok: true, titulo: 'Actividad registrada', texto: [d.horasPorRevisar ? 'Son ' + dura + ': un administrador las revisa antes de sumarlas.' : dura ? 'Quedó con ' + dura + '.' : '', perdidas ? '⚠️ ' + perdidas + (perdidas === 1 ? ' foto no se pudo' : ' fotos no se pudieron') + ' guardar. Avísele al administrador.' : ''] };
     } });
   },
 
@@ -9206,9 +9794,16 @@ ${anexo}`;
         this.toast('Falta ' + falta.map(x => x[1]).join(', '), 'error');
         return;
       }
+      const min = this._minutosActividad(v('actHoraInicio'), v('actHoraFin')), larga = this._duraMucho(v('actTipo'), min);
+      const dijoSi = this._actHoras.de === v('actHoraInicio') + v('actHoraFin'), motivo = larga && dijoSi ? this._actHoras.motivo.trim() : '';
+      if (larga && !motivo) {
+        this._actPintarDuracion(); document.getElementById('actLargas').scrollIntoView({ block: 'center' });
+        this.toast(dijoSi ? 'Escriba por qué fueron tantas horas' : 'Son ' + this._textoDuracion(min) + ': diga si está bien o corrija la hora', 'error');
+        return;
+      }
       if (!(await this._actRecogerSueltos())) return;
       if (!this._actPersonal.length) { document.getElementById('actBuscarPersonal').scrollIntoView({ block: 'center' }); this.toast('Agregue al menos una persona', 'error'); return; }
-      const avisos = this._avisosActividad({ tipo: v('actTipo'), fecha: v('actFecha'), hoy: this.fechaLocalISO(new Date()).slice(0, 10), hi: v('actHoraInicio'), hf: v('actHoraFin'),
+      const avisos = this._avisosActividad({ tipo: v('actTipo'), fecha: v('actFecha'), hoy: this.fechaLocalISO(new Date()).slice(0, 10), hi: v('actHoraInicio'), hf: v('actHoraFin'), motivo,
         personal: this._actPersonal, atenciones: this._atencionesParaEnviar(), usuario: this.usuario.nombreCompleto || this.usuario.nombre || 'usted' });
       if (avisos.length && !(await this._confirmarAsync('<b>Revise antes de guardar:</b><br><br>' + avisos.map(a => '• ' + this._esc(a)).join('<br>'), 'Guardar así', 'Corregir'))) return;
       // idCliente estable por intento: el servidor ignora los envíos repetidos del mismo formulario.
@@ -9217,13 +9812,13 @@ ${anexo}`;
       const payload = {
         accion: 'crearActividad',
         idCliente: this._actIdCliente,
-        revisarParecida: true,
+        revisarParecida: true, revisarCruces: true, horasMotivo: motivo,
         tipo: v('actTipo'), descripcion: v('actDescripcion'), fecha: v('actFecha'),
         horaInicio: v('actHoraInicio'),
         horaFin: v('actHoraFin'),
         lugar: v('actLugar'),
         novedades: v('actNovedades'),
-        personal: this._actPersonal,
+        personal: this._actPersonal.map(p => Object.assign({}, p, { horasPropias: this._horasPropiasDe(p, min) })),
         recursos: this._actRecursos,
         registradoPor: this.usuario.nombre,
         emailRegistrador: this.usuario.email,
@@ -9246,7 +9841,16 @@ ${anexo}`;
         payload.confirmada = true;
         r = await this._actEnviar(payload);
       }
+      if (r.cruces) {
+        const seguir = await this._confirmarAsync('<b>Ya están en otra actividad a esa hora:</b><br><br>' + r.cruces.map(c => '• ' + this._esc(c.persona + ': ' + c.con + ', ' + this._rangoHoras(c.horaInicio, c.horaFin).toLowerCase())).join('<br>')
+          + '<br><br>Si estuvieron menos tiempo en una, póngalo en “Tiempo”. Así no se cuentan dos veces.', 'Guardar así', 'Corregir');
+        if (!seguir) return;
+        payload.crucesVistos = true;
+        r = await this._actEnviar(payload);
+      }
       if (!r.ok) return;
+      DB.guardarConfig('actividadUltima:' + this.usuario.email, { tipo: payload.tipo, descripcion: payload.descripcion, lugar: payload.lugar, modalidad: payload.modalidad,
+        personal: this._actPersonal.map(p => ({ nombre: p.nombre, cedula: p.cedula, rango: p.rango, telefono: p.telefono, esEncargado: !!p.esEncargado })), recursos: this._actRecursos }).catch(() => {});
       this._actLimpiar();
       this._actGuardarBorrador();
       this.irA('pantallaListaActividades');
@@ -9256,106 +9860,167 @@ ${anexo}`;
   async cargarListaActividades() {
     const cont = document.getElementById('listaActividadesContenido');
     if (!cont) return;
+    const turno = this._laTurno = (this._laTurno || 0) + 1, esAdm = this.esAdmin(), u = this.usuario || {};
     cont.innerHTML = this._skeleton(3);
-    const esAdm = this.esAdmin();
-    let htmlAct = '', htmlDom = '';
+    const pedir = datos => this._pedir(datos, 45000).then(d => d && d.ok ? d : null, () => null);
+    const [act, dom] = await Promise.all([pedir(Object.assign({ accion: 'listarActividades', emailFiltro: esAdm ? null : u.email || '', miNombre: u.nombreCompleto || u.nombre || '', miCedula: u.cedula || '' }, esAdm ? {} : { soloMias: true })), pedir({ accion: 'listarDomingos' })]);
+    if (turno !== this._laTurno) return;   // salió y volvió a entrar: ya hay otra carga en camino
+    this._listaActividades = act ? act.actividades || [] : null;
+    this._listaDomingos = dom ? dom.domingos || [] : null;
+    this._laVer = 30; this._laBuscar = ''; this._laVerDom = 10;
+    cont.innerHTML = '<div id="laRevisar"></div><div class="ops-section-label">Actividades</div>'
+      + (this._listaActividades && this._listaActividades.length > 5 ? '<input type="search" id="laBuscar" class="act-buscar" placeholder="Buscar por tipo, lugar, fecha o persona" aria-label="Buscar actividades" oninput="app._laBuscar=this.value;app._laVer=30;app._pintarActividades()">' : '')
+      + '<div id="laActs"></div>'
+      + '<div class="ops-section-label ops-section-attendance">Asistencia de domingos</div><div id="laDoms"></div>';
+    this._pintarActividades(); this._pintarDomingos();
+    if (esAdm) this._cargarHorasRevisar();
+  },
 
-    // 1) Actividades
+  _noCargo() { return '<div class="aviso-ambar" role="alert"><p><b>No se pudo cargar.</b> Revise la señal.</p><button type="button" class="btn-linea" onclick="app.cargarListaActividades()">Volver a intentar</button></div>'; },
+
+  _pintarDomingos() {
+    const caja = document.getElementById('laDoms'), todos = this._listaDomingos, e = x => app._esc(x);
+    if (!caja) return;
+    if (!todos) { caja.innerHTML = this._noCargo(); return; }
+    const mio = { PRESENTE: 'Usted: presente', AUSENTE_EXCUSA: 'Usted: con excusa', AUSENTE_SIN_EXCUSA: 'Usted: faltó sin excusa' };
+    caja.innerHTML = (todos.slice(0, this._laVerDom).map(d => '<div class="ops-log-item ops-log-attendance act-item"><button type="button" class="act-ver" data-f="' + e(d.fecha) + '" onclick="app.verAsistenciaDomingo(this.dataset.f)"><b>' + e(this._fechaCorta(d.fecha)) + (d.tipo ? ', ' + e(d.tipo) : '') + '</b>'
+        + (d.tema ? '<span>' + e(d.tema) + '</span>' : '')
+        + '<span>Presentes: ' + (d.presentes || 0) + '. Con excusa: ' + (d.excusados || 0) + '. Sin excusa: ' + (d.sinExcusa || 0) + '.</span>'
+        + (mio[d.yo] ? '<strong>' + mio[d.yo] + '</strong>' : '') + '</button></div>').join('') || '<p class="act-cuenta">Todavía no hay domingos registrados.</p>')
+      + (todos.length > this._laVerDom ? '<button type="button" class="btn-linea" onclick="app._laVerDom+=20;app._pintarDomingos()">Ver anteriores (' + (todos.length - this._laVerDom) + ')</button>' : '');
+  },
+
+  _pintarActividades() {
+    const caja = document.getElementById('laActs'), todas = this._listaActividades;
+    if (!caja) return;
+    if (!todas) { caja.innerHTML = this._noCargo(); return; }
+    const q = this._normFuerte(this._laBuscar), hay = !q ? todas : todas.filter(a => this._normFuerte([a.tipo, a.descripcion, a.lugar, a.registradoPor, a.comandante, this._fechaCorta(a.fecha), String(a.fecha || '').slice(0, 10)].join(' ')).includes(q));
+    caja.innerHTML = (hay.slice(0, this._laVer).map(a => this._tarjetaActividad(a)).join('') || '<p class="act-cuenta">' + (q ? 'Ninguna actividad tiene esas palabras.' : 'Todavía no hay actividades. Regístrelas en “Nueva actividad”.') + '</p>')
+      + (hay.length > this._laVer ? '<button type="button" class="btn-linea" onclick="app._laVer+=30;app._pintarActividades()">Ver anteriores (' + (hay.length - this._laVer) + ')</button>' : '');
+  },
+
+  _enHoras(h) { return this._textoDuracion(Math.round((Number(h) || 0) * 60)).replace(/ /g, '\u00a0'); },
+
+  _tarjetaActividad(a) {
+    const e = x => app._esc(x), id = e(a.id), n = Number(a.numUnidades) || 0;
+    return '<div class="ops-log-item ops-log-activity act-item"><button type="button" class="act-ver" data-id="' + id + '" onclick="app.verDetalleActividad(this.dataset.id)"><b>' + e(a.tipo) + '</b>'
+      + (a.descripcion ? '<span>' + e(a.descripcion) + '</span>' : '')
+      + '<span>' + e(this._fechaCorta(a.fecha)) + '. ' + e(this._punto(this._rangoHoras(a.horaInicio, a.horaFin) + (Number(a.duracion) > 0 ? ' (' + this._enHoras(a.duracion) + ')' : ''))) + '</span>'
+      + '<span>' + [n + (n === 1 ? ' persona' : ' personas'), a.lugar, a.registradoPor && 'registró ' + a.registradoPor].filter(Boolean).map(e).join(', ') + '.</span>'
+      + (a.participe ? '<strong>Usted: ' + (Number(a.misHoras) > 0 ? this._enHoras(a.misHoras) : 'sin horas') + '</strong>' : '')
+      + (a.horasEstado === 'PENDIENTE' ? '<strong class="act-marca">Horas por revisar: todavía no suman</strong>' : '') + '</button>'
+      + (this.esAdmin() ? '<div class="act-botones"><button type="button" data-id="' + id + '" onclick="app.editarActividad(this.dataset.id)">Editar</button><button type="button" class="quitar" data-id="' + id + '" onclick="app.eliminarActividad(this.dataset.id)">Eliminar</button></div>' : '') + '</div>';
+  },
+
+  // ─── Horas por revisar (administrador) ───────────────────────────────────
+  async _cargarHorasRevisar() {
+    const caja = document.getElementById('laRevisar'), d = await this._pedir({ accion: 'listarHorasPorRevisar' }, 45000).catch(() => ({}));
+    if (!caja || !caja.isConnected || !d.ok) return;
+    this._horasRev = d.actividades || []; this._horasRevTotal = d.total || 0;
+    this._pintarHorasRevisar(false);
+  },
+
+  _pintarHorasRevisar(abierta) {
+    const caja = document.getElementById('laRevisar'), l = this._horasRev || [], e = x => app._esc(x), pend = l.filter(a => a.motivo === 'pendiente').length;
+    if (!caja) return;
+    this._horasRevAbierta = abierta;
+    if (!l.length) { caja.innerHTML = ''; return; }
+    const boton = (txt, mas) => '<button type="button" class="btn-linea" ' + mas + '>' + txt + '</button>';
+    const tarjeta = a => {
+      const min = this._minutosActividad(a.horaInicio, a.horaFin), menos = min > 720 ? this._masMinutos(a.horaFin, 720) : '';
+      const porque = a.motivo === 'cero' ? 'No tiene horas, así que no le suma a nadie.'
+        : a.motivo === 'cruce' ? a.cruces.map(c => e(c.persona) + ' también está en ' + e(c.con) + ' (' + e(this._rangoHoras(c.horaInicio, c.horaFin).toLowerCase()) + ').').join('<br>') + (a.masCruces ? '<br>Y ' + a.masCruces + ' más.' : '')
+        : a.nota ? 'Quien la registró dice: “' + e(a.nota) + '”' : 'Es mucho tiempo. Mire si pusieron mañana en vez de tarde.';
+      return '<div class="act-item hr-item" data-id="' + e(a.id) + '"><b>' + e(a.tipo) + (a.descripcion ? ': ' + e(a.descripcion) : '') + '</b><span>' + e(this._fechaCorta(a.fecha)) + '. ' + e(this._rangoHoras(a.horaInicio, a.horaFin)) + (min ? ' (<strong>' + this._enHoras(min / 60) + '</strong>)' : '') + '.</span><span>'
+        + a.personas + (a.personas === 1 ? ' persona' : ' personas') + (a.registradoPor ? ', registró ' + e(a.registradoPor) : '') + '.</span><span>' + porque + '</span>'
+        + (menos ? boton('Terminó a las ' + this._hora12(menos) + ' (' + this._textoDuracion(min - 720) + ')', 'data-fin="' + menos + '" onclick="app._decidirHoras(this,\'corregir\')"') : '')
+        + boton(a.motivo === 'cero' ? 'Dejarla sin horas' : 'Están bien: ' + this._textoDuracion(min), 'onclick="app._decidirHoras(this,\'bien\')"')
+        + boton('Poner otras horas', 'onclick="app._decidirHoras(this,\'otras\')"')
+        + (a.motivo === 'cruce' ? boton('Cambiar el tiempo de cada persona', 'onclick="app.editarActividad(this.parentNode.dataset.id)"') : '') + '</div>';
+    };
+    caja.innerHTML = '<div class="aviso-ambar"><p><b>Horas por revisar: ' + this._horasRevTotal + '</b></p><p>' + (pend ? (pend === 1 ? 'Una no suma' : pend + ' no suman') + ' hasta que la' + (pend === 1 ? '' : 's') + ' revise. ' : '') + 'Son actividades muy largas, sin horas o con la misma persona en dos a la vez.</p>'
+      + boton(abierta ? 'Cerrar' : 'Revisar', 'aria-expanded="' + abierta + '" onclick="app._pintarHorasRevisar(' + !abierta + ')"') + '</div>' + (abierta ? l.map(tarjeta).join('') + (this._horasRevTotal > l.length ? '<p class="act-cuenta">Y ' + (this._horasRevTotal - l.length) + ' más: salen al terminar estas.</p>' : '') : '');
+  },
+
+  async _decidirHoras(btn, que) {
+    const id = btn.parentNode.dataset.id, a = (this._horasRev || []).find(x => String(x.id) === id);
+    if (!a) return;
+    await this._conBloqueo(btn, 'Guardando...', async () => {
+      const h = que === 'otras' ? await this._ventanaHoras(a) : { horaInicio: a.horaInicio, horaFin: btn.dataset.fin || a.horaFin };
+      if (!h || !(await this._obtenerPwdAdmin('Contraseña de administrador'))) return;
+      const d = await this._guardarHoras(Object.assign({ id, decision: que === 'bien' ? 'bien' : 'corregir', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession }, h));
+      if (!d) return;
+      this._horasRev = this._horasRev.filter(x => x !== a); this._horasRevTotal--;
+      const f = (this._listaActividades || []).find(x => String(x.id) === id);
+      if (f) { f.horasEstado = 'REVISADA'; if (que !== 'bien') { f.horaInicio = h.horaInicio; f.horaFin = h.horaFin; f.duracion = d.horas; } this._pintarActividades(); }
+      this.toast('Guardado: quedó con ' + (d.horas ? this._enHoras(d.horas) : 'cero horas'), 'exito');
+      if (!this._horasRev.length && this._horasRevTotal > 0) await this._cargarHorasRevisar();
+      this._pintarHorasRevisar(true);
+    });
+  },
+
+  async _guardarHoras(datos) {
     try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'listarActividades', emailFiltro: esAdm ? null : (this.usuario ? this.usuario.email : '') })
-      });
-      const data = await resp.json();
-      if (data.ok && data.actividades && data.actividades.length) {
-        this._listaActividades = data.actividades;
-        htmlAct = data.actividades.map((a) =>
-          '<div class="ops-log-item ops-log-activity" style="background:#fff;border-radius:12px;padding:14px;margin-bottom:10px;border-left:4px solid #1a5276;">'
-          +'<div style="display:flex;justify-content:space-between;align-items:flex-start;">'
-          +'<div style="flex:1;cursor:pointer;" data-actid="'+a.id+'" onclick="app.verDetalleActividad(this.dataset.actid)">'
-          +'<div style="font-weight:700;color:#1a5276;">'+app._esc(a.tipo)+' - '+app._esc(String(a.descripcion||'').substring(0,50))+'</div>'
-          +'<div style="font-size:13px;color:#666;margin-top:4px;">'+(String(a.fecha||'').substring(0,10))+' | '+a.duracion+'h | 👥 '+a.numUnidades+'</div>'
-          +'<div style="font-size:12px;color:#999;margin-top:2px;">Por: '+a.registradoPor+'</div>'
-          +'</div>'
-          +(esAdm?'<button data-actid="'+a.id+'" data-acttipo="'+encodeURIComponent(a.tipo)+'" onclick="event.stopPropagation();app.eliminarActividad(this.dataset.actid,decodeURIComponent(this.dataset.acttipo));" style="background:none;border:none;color:#c00;font-size:22px;cursor:pointer;padding:4px 8px;" title="Eliminar">&#128465;</button>'+'<button data-actid="'+a.id+'" onclick="event.stopPropagation();app.editarActividad(this.dataset.actid);" style="background:none;border:none;color:#1a5276;font-size:20px;cursor:pointer;padding:4px 8px;" title="Editar">&#9998;</button>':'')
-          +'</div></div>'
-        ).join('');
-      } else {
-        htmlAct = '<div class="empty-state" style="text-align:center;padding:20px;color:#999;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-activity" xlink:href="#empty-activity" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>No hay actividades registradas</div>';
-      }
-    } catch(e) { htmlAct = '<div style="color:#c00;padding:14px;">Error cargando actividades</div>'; }
+      const d = await this._pedir(Object.assign({ accion: 'revisarHoras' }, datos), 45000);
+      if (d.ok) return d;
+      this.toast(d.error || 'No se guardó', 'error');
+    } catch (e) { this.toast('No se guardó: revise la señal y toque otra vez', 'error'); }
+    return null;
+  },
 
-    // 2) Asistencia de domingos (con presentes / excusa / sin excusa)
-    try {
-      const rD = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'listarDomingos' })
-      });
-      const dD = await rD.json();
-      if (dD.ok && dD.domingos && dD.domingos.length) {
-        htmlDom = dD.domingos.map(d =>
-          '<div class="ops-log-item ops-log-attendance" style="background:#fff;border-radius:12px;padding:14px;margin-bottom:10px;border-left:4px solid #1e8449;cursor:pointer;" data-f="'+app._esc(d.fecha)+'" onclick="app.verAsistenciaDomingo(this.dataset.f)">'
-          +'<div style="font-weight:700;color:#1e8449;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> '+app._esc(d.fecha)+(d.tipo?' — '+app._esc(d.tipo):'')+'</div>'
-          +(d.tema?'<div style="font-size:12px;color:#666;margin:2px 0;">'+app._esc(d.tema)+'</div>':'')
-          +'<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">'
-          +'<span style="background:#e8f5e9;color:#1e8449;border-radius:6px;padding:3px 8px;font-size:12px;font-weight:700;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m5 12 4 4L19 6"/></svg> Presentes: '+(d.presentes||0)+'</span>'
-          +'<span style="background:#fff8e1;color:#e65100;border-radius:6px;padding:3px 8px;font-size:12px;font-weight:700;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg> Con excusa: '+(d.excusados||0)+'</span>'
-          +'<span style="background:#ffebee;color:#c00;border-radius:6px;padding:3px 8px;font-size:12px;font-weight:700;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg> Sin excusa: '+(d.sinExcusa||0)+'</span>'
-          +'</div></div>'
-        ).join('');
-      } else {
-        htmlDom = '<div class="empty-state" style="text-align:center;padding:20px;color:#999;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-activity" xlink:href="#empty-activity" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>No hay domingos registrados</div>';
-      }
-    } catch(e) { htmlDom = '<div style="color:#c00;padding:14px;">Error cargando domingos</div>'; }
+  /* Cambiar solo las horas: el administrador al revisar, o quien la registró desde el detalle. */
+  _ventanaHoras(a, conMotivo) {
+    return new Promise(listo => {
+      const modal = document.createElement('div');
+      modal.className = 'cbvi-modal-js elegir-varias';
+      modal.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Corregir las horas"><h3>¿De qué hora a qué hora fue?</h3><p class="act-cuenta">' + app._esc([a.tipo, this._fechaCorta(a.fecha)].filter(Boolean).join(', ')) + '</p>'
+        + '<label>Hora de inicio<input type="time" value="' + app._esc(a.horaInicio || '') + '"></label><label>Hora de fin<input type="time" value="' + app._esc(a.horaFin || '') + '"></label><p class="act-cuenta" role="status"></p>'
+        + '<label data-motivo hidden>¿Por qué tantas horas? *<input type="text" maxlength="200"></label><button type="button" class="btn-linea lleno" data-ok>Guardar horas</button><button type="button" class="btn-linea" data-no>Cancelar</button></div>';
+      document.body.appendChild(modal);
+      const q = s => modal.querySelector(s), [hi, hf] = modal.querySelectorAll('[type=time]'), caja = q('[data-motivo]'), motivo = q('[type=text]');
+      const pintar = () => { const m = this._minutosActividad(hi.value, hf.value); q('[role=status]').textContent = m ? 'Dura ' + this._textoDuracion(m) + '. ' + this._punto(this._rangoHoras(hi.value, hf.value)) : 'Ponga la hora de inicio y la de fin.'; q('[data-ok]').disabled = !m; caja.hidden = !conMotivo || !this._duraMucho(a.tipo, m); };
+      const fin = r => { this._cerrarModalJS(modal); listo(r); };
+      hi.oninput = hf.oninput = pintar; pintar();
+      q('[data-ok]').onclick = () => { if (!caja.hidden && !motivo.value.trim()) { this.toast('Escriba por qué fueron tantas horas', 'error'); motivo.focus(); return; } fin({ horaInicio: hi.value, horaFin: hf.value, horasMotivo: caja.hidden ? '' : motivo.value.trim() }); };
+      q('[data-no]').onclick = () => fin(null);
+    });
+  },
 
-    cont.innerHTML =
-      '<div class="ops-section-label" style="font-size:13px;font-weight:700;color:#1a5276;margin:4px 0 8px;letter-spacing:.5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="5" y="4" width="14" height="18" rx="2"/><path d="M9 4V2h6v2M8 10h8M8 14h8M8 18h5"/></svg> Actividades</div>' + htmlAct
-      + '<div class="ops-section-label ops-section-attendance" style="font-size:13px;font-weight:700;color:#1e8449;margin:18px 0 8px;letter-spacing:.5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> Asistencia de domingos</div>' + htmlDom;
+  async _corregirHorasDetalle(btn) {
+    const a = this._detalleActividadData;
+    if (!a) return;
+    await this._conBloqueo(btn, 'Guardando...', async () => {
+      const propia = a.puedeCorregirHoras === true, h = await this._ventanaHoras(a, propia);
+      if (!h || (!propia && !(await this._obtenerPwdAdmin('Contraseña de administrador')))) return;
+      const d = await this._guardarHoras(Object.assign({ id: a.id }, propia ? { propia: true } : { decision: 'corregir', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession }, h));
+      if (!d) return;
+      this.toast('Quedó con ' + this._enHoras(d.horas) + (d.horasPorRevisar ? '. Un administrador las revisa antes de sumarlas' : ''), 'exito');
+      if (this._actividadActual === a.id) this.verDetalleActividad(a.id);
+    });
   },
 
   async verDetalleActividad(id) {
-    this._actividadActual = id;
-    this.irA('pantallaDetalleActividad');
-    const cont = document.getElementById('detalleActividadContenido');
+    this._actividadActual = id; this._detalleActividadData = null;
+    if (this.pantallaActual !== 'pantallaDetalleActividad') this.irA('pantallaDetalleActividad');
+    const cont = document.getElementById('detalleActividadContenido'), e = x => app._esc(x);
     cont.innerHTML = app._cargador('Cargando…');
-    try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'obtenerActividad', id })
-      });
-      const data = await resp.json();
-      if (!data.ok) throw new Error(data.error);
-      const a = data.actividad;
-      this._detalleActividadData = a;
-      cont.innerHTML = `
-        <div class="ops-dossier-card" style="background:#fff;border-radius:12px;padding:16px;margin-bottom:12px;">
-          <div class="ops-dossier-title" style="font-size:18px;font-weight:700;color:#1a5276;margin-bottom:8px;">${app._esc(a.tipo)}
-            ${a.modalidad === 'Paga'
-              ? '<span style="font-size:11px;font-weight:700;background:#fef3c7;color:#92600a;border-radius:10px;padding:2px 8px;margin-left:6px;vertical-align:middle;">💵 PAGA</span>'
-              : '<span style="font-size:11px;font-weight:700;background:#e7f3e7;color:#1e6b2f;border-radius:10px;padding:2px 8px;margin-left:6px;vertical-align:middle;">🙋 VOLUNTARIA</span>'}
-          </div>
-          <div style="color:#333;margin-bottom:6px;">${app._esc(a.descripcion)}</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:13px;color:#555;">
-            <div><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> ${app._esc(a.fecha)}</div><div><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0z"/><circle cx="12" cy="10" r="2.5"/></svg> ${app._esc(a.lugar||'-')}</div>
-            <div>🕐 ${a.horaInicio||'-'} <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m9 5 7 7-7 7"/></svg> ${a.horaFin||'-'}</div><div>⏱️ ${a.duracion}h</div>
-          </div>
-          ${a.novedades ? `<div style="margin-top:8px;padding:8px;background:#f5f5f5;border-radius:6px;font-size:13px;">${app._esc(a.novedades)}</div>` : ''}
-        </div>
-        <div class="ops-dossier-card" style="background:#fff;border-radius:12px;padding:16px;margin-bottom:12px;">
-          <div style="font-weight:700;margin-bottom:8px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.5"/><path d="M3 20c.7-4 3-6 6-6s5.3 2 6 6M15 15c3 0 5 2 5.5 5"/></svg> Personal (${a.personal.length})</div>
-          ${a.personal.map(p => `<div style="padding:6px 0;border-bottom:1px solid #f0f0f0;font-size:14px;">
-            <strong>${app._esc(p.nombre)}</strong> — ${app._esc(p.rango)}<div style="font-size:12px;color:#666;">CC: ${app._esc(p.cedula)}</div>
-          </div>`).join('')}
-        </div>
-        ${(a.fotoInicio||a.fotoMedio||a.fotoFin||a.fotoF4||a.fotoF5||a.fotoF6) ? `
-        <div class="ops-dossier-card" style="background:#fff;border-radius:12px;padding:16px;margin-bottom:12px;">
-          <div style="font-weight:700;margin-bottom:8px;">📸 Fotos</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
-            ${[a.fotoInicio,a.fotoMedio,a.fotoFin,a.fotoF4,a.fotoF5,a.fotoF6].map((f,idx) => f ? `<div><div style="font-size:11px;color:#666;text-align:center;">Foto ${idx+1}</div><img src="${app._esc(this._imgDrive(f))}" style="width:100%;border-radius:6px;"></div>` : '').join('')}
-          </div>
-        </div>` : ''}
-        ${this._atencionesDetalleHTML(a.atenciones)}`;
-    } catch(e) { cont.innerHTML = `<div style="color:#c00;padding:20px;">Error: ${app._esc(e.message)}</div>`; }
+    let r; try { r = await this._pedir({ accion: 'obtenerActividad', id }, 60000); } catch (err) { r = { error: 'Revise la señal.' }; }
+    if (this._actividadActual !== id) return;   // ya abrió otra: esta respuesta llegó tarde
+    if (!r.ok) {
+      cont.innerHTML = '<div class="aviso-ambar" role="alert"><p><b>No se pudo abrir la actividad.</b> ' + e(r.error || '') + '</p><button type="button" class="btn-linea" onclick="app.verDetalleActividad(app._actividadActual)">Volver a intentar</button></div>';
+      return;
+    }
+    const a = this._detalleActividadData = r.actividad, tarjeta = x => '<div class="ops-dossier-card act-ficha">' + x + '</div>';
+    const fotos = [a.fotoInicio, a.fotoMedio, a.fotoFin, a.fotoF4, a.fotoF5, a.fotoF6].filter(Boolean), horas = Number(a.duracion) || 0;
+    cont.innerHTML = tarjeta('<h3>' + e(a.tipo) + '</h3><p>' + (a.modalidad === 'Paga' ? 'Paga (contratada)' : 'Voluntaria') + '</p>' + (a.descripcion ? '<p>' + e(a.descripcion) + '</p>' : '')
+        + '<p><b>' + e(this._fechaCorta(a.fecha)) + '</b>' + (a.lugar ? ', ' + e(a.lugar) : '') + '</p><p>' + e(this._punto(this._rangoHoras(a.horaInicio, a.horaFin))) + ' ' + (horas ? '<b>' + this._enHoras(horas) + '</b>.' : 'No suma horas.') + '</p>'
+        + (a.horasEstado === 'PENDIENTE' ? '<p class="act-marca">Horas por revisar: un administrador las revisa antes de sumarlas.' + (a.horasNota ? ' Motivo: ' + e(a.horasNota) : '') + '</p>' : '')
+        + (a.novedades ? '<p><b>Novedades:</b> ' + e(a.novedades) + '</p>' : '') + (a.registradoPor ? '<p>Registró: ' + e(a.registradoPor) + '</p>' : '')
+        + (a.puedeCorregirHoras || this.esAdmin() ? '<button type="button" class="btn-linea" onclick="app._corregirHorasDetalle(this)">Corregir las horas</button>' : ''))
+      + tarjeta('<h3>Personal (' + a.personal.length + ')</h3>' + a.personal.map(p => '<div class="act-fila"><b>' + e(p.nombre || '(sin nombre)') + '</b>' + (p.esEncargado ? ' (encargado)' : '') + '<span>' + [p.rango, p.cedula && 'CC ' + p.cedula, p.horasPropias && 'estuvo ' + this._enHoras(p.horasPropias)].filter(Boolean).map(e).join(', ') + '</span></div>').join(''))
+      + ((a.recursos || []).length ? tarjeta('<h3>Vehículos (' + a.recursos.length + ')</h3>' + a.recursos.map(v => '<div class="act-fila"><b>' + e(v.tipo) + '</b>' + (v.codigo && v.codigo !== v.tipo ? ' ' + e(v.codigo) : '') + (v.responsable ? '<span>Maquinista: ' + e(v.responsable) + '</span>' : '') + '</div>').join('')) : '')
+      + (fotos.length ? tarjeta('<h3>Fotos (' + fotos.length + ')</h3><div class="act-fotos">' + fotos.map((f, i) => '<img src="' + e(this._imgDrive(f)) + '" alt="Foto ' + (i + 1) + ' de la actividad" loading="lazy">').join('') + '</div>') : '')
+      + this._atencionesDetalleHTML(a.atenciones);
   },
 
   // v6.42: tarjetas de atenciones para el detalle en pantalla (fotos como URL de Drive).
@@ -9393,7 +10058,7 @@ ${anexo}`;
 
   imprimirActividad() {
     const a = this._detalleActividadData;
-    if (!a) return;
+    if (!a) { this.toast('Espere a que cargue la actividad', 'error'); return; }
     // opener nulo, NO 'noopener' — ver nota en _imprimirReporteEnVentanaNueva.
     const w = window.open('', '_blank', 'width=900,height=1200');
     if (!w) { this.toast('El navegador bloqueó la ventana. Permita pop-ups e intente de nuevo.', 'error'); return; }
@@ -9406,13 +10071,14 @@ ${anexo}`;
       cuerpo: `<h2 class="sec">${app._esc(a.tipo)} <span style="font-size:10pt;font-weight:700;">· ${a.modalidad === 'Paga' ? 'PAGA (contratada)' : 'VOLUNTARIA'}</span></h2>
       <p><strong>Descripción:</strong> ${app._esc(a.descripcion)}</p>
       <table><tr><th>Fecha</th><th>Lugar</th><th>Hora inicio</th><th>Hora fin</th><th>Duración</th></tr>
-      <tr><td>${app._esc(String(a.fecha||'').substring(0,10))}</td><td>${app._esc(a.lugar||'-')}</td><td>${app._esc(a.horaInicio||'-')}</td><td>${app._esc(a.horaFin||'-')}</td><td>${app._esc(a.duracion)}h</td></tr></table>
+      <tr><td>${app._esc(String(a.fecha||'').substring(0,10))}</td><td>${app._esc(a.lugar||'-')}</td><td>${this._hora12(a.horaInicio)||'-'}</td><td>${this._hora12(a.horaFin)||'-'}</td><td>${Number(a.duracion) > 0 ? this._enHoras(a.duracion) : '-'}</td></tr></table>
       ${a.novedades ? `<p><strong>Novedades:</strong> ${app._esc(a.novedades)}</p>` : ''}
 
       <h2 class="sec">Personal asistente (${a.personal.length})</h2>
       <table><tr><th>#</th><th>Nombre</th><th>Cédula</th><th>Rango</th><th>Horas</th></tr>
-      ${a.personal.map((p,i) => `<tr><td>${i+1}</td><td>${app._esc(p.nombre)}</td><td>${app._esc(p.cedula)}</td><td>${app._esc(p.rango)}</td><td>${app._esc(p.horas)}h</td></tr>`).join('')}
+      ${a.personal.map((p,i) => `<tr><td>${i+1}</td><td>${app._esc(p.nombre)}${p.esEncargado ? ' (encargado)' : ''}</td><td>${app._esc(p.cedula)}</td><td>${app._esc(p.rango)}</td><td>${Number(p.horas) > 0 ? this._enHoras(p.horas) : '-'}</td></tr>`).join('')}
       </table>
+      ${(a.recursos || []).length ? `<h2 class="sec">Vehículos</h2><table><tr><th>Vehículo</th><th>Maquinista</th></tr>${a.recursos.map(v => `<tr><td>${app._esc(v.tipo)}${v.codigo && v.codigo !== v.tipo ? ' ' + app._esc(v.codigo) : ''}</td><td>${app._esc(v.responsable || '-')}</td></tr>`).join('')}</table>` : ''}
 
       ${(a.fotoInicio||a.fotoMedio||a.fotoFin||a.fotoF4||a.fotoF5||a.fotoF6) ? `<h2 class="sec">Registro fotográfico</h2><div class="fotos">
         ${[a.fotoInicio,a.fotoMedio,a.fotoFin,a.fotoF4,a.fotoF5,a.fotoF6].map((f,idx) => f ? `<div><p style="text-align:center;font-weight:700;font-size:9pt;">Foto ${idx+1}</p><img src="${app._esc(this._imgDrive(f))}"></div>` : '').join('')}
@@ -9433,108 +10099,161 @@ ${anexo}`;
   _asistRegistros: {},
 
   async cargarPantallaAsistencia() {
-    const esAdmin = this.esAdmin();
-    const adminPanel = document.getElementById('asistenciaAdminPanel');
-    if (adminPanel) adminPanel.style.display = esAdmin ? 'block' : 'none';
-    const sanPanel = document.getElementById('asistSancionesPanel');
-
-    // Cargar historial de domingos
-    try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'listarDomingos' })
-      });
-      const data = await resp.json();
-      const hist = document.getElementById('asistHistorial');
-      if (!data.ok || !data.domingos.length) {
-        hist.innerHTML = '<div class="empty-state" style="color:#999;text-align:center;padding:10px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-activity" xlink:href="#empty-activity" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin registros aún</div>'; return;
-      }
-      hist.innerHTML = data.domingos.slice(0,10).map(d => {
-        const f = typeof d === 'string' ? d : d.fecha;
-        const tipo = typeof d === 'object' ? (d.tipo||'') : '';
-        const tema = typeof d === 'object' ? (d.tema||'') : '';
-        const esAdmH = this.esAdmin();
-        return '<div class="ops-history-row" style="padding:10px;border-bottom:1px solid #f0f0f0;">'
-          + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">'
-          + '<span data-f="'+app._esc(f)+'" onclick="app.verAsistenciaDomingo(this.dataset.f)" style="font-weight:600;cursor:pointer;flex:1;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> '+f+(tipo?' — '+app._esc(tipo):'')+'</span>'
-          + (esAdmH
-            ? '<button data-f="'+app._esc(f)+'" onclick="app.editarDomingo(this.dataset.f)" style="background:#1a5276;color:#fff;border:none;border-radius:6px;padding:4px 8px;cursor:pointer;font-size:12px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg></button>'
-              + '<button data-f="'+app._esc(f)+'" onclick="app.eliminarDomingo(this.dataset.f)" style="background:#c00;color:#fff;border:none;border-radius:6px;padding:4px 8px;cursor:pointer;font-size:12px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></svg></button>'
-            : '')
-          + '<span data-f="'+app._esc(f)+'" onclick="app.verAsistenciaDomingo(this.dataset.f)" style="color:#1a5276;font-size:13px;cursor:pointer;">Ver <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m9 5 7 7-7 7"/></svg></span>'
-          + '</div>'
-          + (tema ? '<div style="font-size:12px;color:#666;margin-top:2px;">'+app._esc(tema)+'</div>' : '')
-          + '</div>';
-      }).join('');
-    } catch(e) {}
-
-    // v5.64 (BUG 1): la lista editable de deudores se movió a su propia
-    // pantalla (Ver Deudores). Aquí solo queda un aviso compacto con enlace.
-    if (esAdmin) {
-      try {
-        const resp2 = await fetch(URL_BACKEND, {
-          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ accion: 'listarSanciones', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' })
-        });
-        const d2 = await resp2.json();
-        if (d2.ok && d2.sanciones.length) {
-          sanPanel.style.display = 'block';
-          document.getElementById('asistSanciones').innerHTML =
-            '<div onclick="app.abrirDeudores()" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;">'
-            + '<span>' + d2.sanciones.length + ' unidad(es) con horas de sanción pendientes</span>'
-            + '<span style="color:#c00;font-weight:700;">Ver Deudores <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m9 5 7 7-7 7"/></svg></span></div>';
-        } else {
-          sanPanel.style.display = 'none';
-        }
-      } catch(e) {}
-    }
+    const esAdmin = this.esAdmin(), panel = document.getElementById('asistenciaAdminPanel'), hist = document.getElementById('asistHistorial'), san = document.getElementById('asistSancionesPanel');
+    if (panel) panel.style.display = esAdmin ? 'block' : 'none';
+    if (!this._asistDoms) hist.innerHTML = app._cargador('Cargando los domingos…');
+    const [d, s] = await Promise.all([
+      this._pedir({ accion: 'listarDomingos' }, 45000).catch(() => null),
+      esAdmin ? this._pedir({ accion: 'listarSanciones', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' }, 45000).catch(() => null) : null
+    ]);
+    this._asistDoms = d && d.ok ? d.domingos || [] : null;
+    this._asistVer = this._asistVer || 10;
+    this._pintarHistorialDomingos();
+    // v5.64 (BUG 1): la lista editable de deudores vive en su propia pantalla; aquí solo el aviso. v6.89: sin contar a los retirados.
+    const n = ((s && s.ok && s.sanciones) || []).filter(x => !x.retirado).length;
+    san.style.display = n ? 'block' : 'none';
+    if (n) document.getElementById('asistSanciones').innerHTML = '<button type="button" class="btn-linea" onclick="app.abrirDeudores()">' + (n === 1 ? 'Una unidad debe horas' : n + ' unidades deben horas') + '. Ver quiénes</button>';
   },
 
-  async cargarListaAsistencia() {
-    const fecha = document.getElementById('asistFecha').value;
-    if (!fecha) return;
-    const cont = document.getElementById('asistListaPersonal');
+  _pintarHistorialDomingos() {
+    const hist = document.getElementById('asistHistorial'), todos = this._asistDoms, e = x => app._esc(x);
+    if (!hist) return;
+    if (!todos) { hist.innerHTML = '<div class="aviso-ambar" role="alert"><p><b>No se pudieron cargar los domingos.</b> Revise la señal.</p><button type="button" class="btn-linea" onclick="app.cargarPantallaAsistencia()">Volver a intentar</button></div>'; return; }
+    hist.innerHTML = (todos.slice(0, this._asistVer).map(d => '<div class="ops-history-row act-item"><button type="button" class="act-ver" data-f="' + e(d.fecha) + '" onclick="app.verAsistenciaDomingo(this.dataset.f)"><b>' + e(this._fechaCorta(d.fecha)) + (d.tipo ? ', ' + e(d.tipo) : '') + '</b>'
+        + (d.tema ? '<span>' + e(d.tema) + '</span>' : '') + '<span>Presentes: ' + (d.presentes || 0) + '. Con excusa: ' + (d.excusados || 0) + '. Sin excusa: ' + (d.sinExcusa || 0) + '.</span></button>'
+        + (this.esAdmin() ? '<div class="act-botones"><button type="button" data-f="' + e(d.fecha) + '" onclick="app.editarDomingo(this.dataset.f)">Corregir</button><button type="button" class="quitar" data-f="' + e(d.fecha) + '" onclick="app.eliminarDomingo(this.dataset.f)">Eliminar</button></div>' : '') + '</div>').join('')
+      || '<p class="act-cuenta">Todavía no hay domingos registrados.</p>')
+      + (todos.length > this._asistVer ? '<button type="button" class="btn-linea" onclick="app._asistVer+=20;app._pintarHistorialDomingos()">Ver anteriores (' + (todos.length - this._asistVer) + ')</button>' : '');
+  },
+
+  /* v6.89: una sola pantalla para registrar y para corregir un domingo. Lo marcado se guarda en el teléfono por fecha
+     (se perdía todo si Android cerraba la app o no había señal) y solo se borra cuando el servidor confirma.
+     otro = abrir otro domingo sin preguntar si las marcas eran de esa fecha. */
+  async cargarListaAsistencia(otro) {
+    const campo = document.getElementById('asistFecha'), cont = document.getElementById('asistListaPersonal'), antes = this._asistCargada;
+    let fecha = campo.value;
+    if (!fecha || this._asistPreguntando) return;   // el calendario puede avisar dos veces del mismo cambio
+    if (this._asistDirty && antes === fecha) { this._renderAsistencia(); return; }
+    const turno = this._asistTurno = (this._asistTurno || 0) + 1, vigente = () => turno === this._asistTurno;
+    const botones = ver => ['btnGuardarAsistencia', 'btnMostrarNuevoBombero'].forEach(id => { const b = document.getElementById(id); if (b) b.style.display = ver ? 'block' : 'none'; });
+    let llevar = null;
+    if (this._asistPorGuardar() && antes) {
+      await this._asistGuardarBorrador();
+      this._asistPreguntando = otro !== true && this._asistDirty;
+      if (this._asistPreguntando && await this._confirmarAsync('<b>Ya marcó la asistencia del ' + app._esc(this._fechaCorta(antes)) + '</b><br><br>¿Esas marcas son del ' + app._esc(this._fechaCorta(fecha)) + '?', 'Sí, corregir la fecha', 'No, abrir otro día')) llevar = this._asistCopia();
+      this._asistPreguntando = false; fecha = campo.value || fecha;
+      if (!vigente()) return;
+    }
+    botones(false);
     cont.innerHTML = app._cargador('Cargando el personal…');
-    document.getElementById('btnGuardarAsistencia').style.display = 'block';
-    const _nb=document.getElementById('btnMostrarNuevoBombero');if(_nb)_nb.style.display='block';
-    this._asistRegistros = {};
+    this._asistRegistros = {}; this._asistCargada = ''; this._asistMarca = ''; this._asistPrevios = 0; this._asistSinRed = false;
+    this._asistEncargados = []; this._asistFotos = {}; this._asistFotosYa = {}; this._asistPintarFotos();
+    this._asistRecibo = 'as' + Date.now() + Math.random().toString(36).slice(2, 8);
     this._asistDirty = false;   // v6.33: recién cargado desde el servidor, nada sin guardar
+    let personal, guardado = { registros: [], marca: '' };
     try {
-      const [r1,r2]=await Promise.all([
-        fetch(URL_BACKEND,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({accion:'listarTodoPersonal'})}),
-        fetch(URL_BACKEND,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({accion:'listarAsistenciaDomingo',fecha})})
-      ]);
-      const [d1,d2]=await Promise.all([r1.json(),r2.json()]);
-      // v5.81: se restaura también la observación previa (no solo el estado)
-      const prev={}; if(d2.ok) d2.registros.forEach(r=>{prev[r.cedula||r.nombre]={estado:r.estado,observacion:String(r.observacion||'')};});
-      /* v6.00 FIX (pérdida de datos) — precargar la CABECERA del domingo.
-         Estos 5 campos se LEÍAN en guardarAsistencia pero no se rellenaban nunca
-         desde lo ya guardado. Como guardarAsistencia manda replaceAll:true, al
-         abrir un domingo existente y pulsar Guardar el backend escribía los 5
-         VACÍOS en todas las filas: se borraban tipo de reunión, tema, lugar,
-         encargado y guardia. listarAsistenciaDomingo ya devolvía estos datos
-         (es lo que consume el modal de ), solo faltaba usarlos acá.
-         Se asignan SIEMPRE, también en blanco cuando el domingo es nuevo: así
-         cambiar de fecha no arrastra el tema del domingo anterior al siguiente. */
-      const _cab = (d2.ok && d2.registros.length) ? d2.registros[0] : {};
-      const _setCab = (id, val) => { const el = document.getElementById(id); if (el) el.value = val || ''; };
-      _setCab('asistTipoReunion', _cab.tipoReunion);
-      _setCab('asistTema', _cab.tema);
-      _setCab('asistLugar', _cab.lugarReunion);
-      this._asistEncargados = Array.isArray(_cab.encargados) ? _cab.encargados.slice(0, 8) : [];
-      this._renderEncargadosDomingo('registro');
-      _setCab('asistComandanteGuardia', _cab.comandanteGuardia);
-      // v5.81: se guarda rango + orden (fila en Personal_CBVI) para llamar a
-      // lista por rangos y en el orden de la hoja (antes el objeto ordenaba
-      // por cédula numérica y el orden quedaba "raro").
-      if(d1.ok) d1.personal.forEach((p,ix)=>{
-        const k=p.cedula||p.nombre; const pv=prev[k]||{};
-        this._asistRegistros[k]={nombre:p.nombre,cedula:p.cedula,rango:p.rango||'BOMBERO',
-          orden:(p.orden!==undefined&&p.orden!==null)?Number(p.orden):(ix+1),
-          estado:pv.estado||'PRESENTE',observacion:pv.observacion||''};
+      const [d1, d2] = await Promise.all([this._pedir({ accion: 'listarTodoPersonal' }, 40000), this._pedir({ accion: 'listarAsistenciaDomingo', fecha, sinFotos: true, adminEmail: this.usuario.email }, 40000)]);
+      if (!vigente()) return;
+      // Si el servidor rechaza una de las dos, no se muestra la lista: antes salían todos presentes y al guardar se borraban las faltas.
+      if (!d1.ok || !d2.ok) throw Object.assign(new Error((d1.ok ? d2 : d1).error || 'El servidor no respondió bien.'), { servidor: true });
+      personal = d1.personal || []; guardado = d2;
+      DB.guardarConfig('asistencia_personal', personal).catch(() => {});
+    } catch (e) {
+      if (!vigente()) return;
+      if (!e.servidor) try { personal = await DB.obtenerConfig('asistencia_personal'); } catch (e2) {}
+      if (!vigente()) return;
+      if (!personal || !personal.length) {
+        cont.innerHTML = '<div class="aviso-ambar" role="alert"><p><b>No se pudo cargar la lista.</b> ' + app._esc(e.servidor ? e.message : 'Revise la señal.') + '</p><button type="button" class="btn-linea" onclick="app.cargarListaAsistencia()">Volver a cargar</button></div>';
+        return;
+      }
+      this._asistSinRed = true;
+    }
+    /* v6.00 (pérdida de datos): la cabecera guardada se vuelve a poner en pantalla, porque al guardar se reescribe el
+       domingo entero. Se asigna siempre, también en blanco, para no arrastrar el tema del domingo anterior. */
+    const previos = guardado.registros || [], _cab = previos[0] || {};
+    this._asistCabecera({ tipoReunion: _cab.tipoReunion, tema: _cab.tema, lugarReunion: _cab.lugarReunion, comandanteGuardia: _cab.comandanteGuardia });
+    this._asistEncargados = Array.isArray(_cab.encargados) ? _cab.encargados.slice(0, 8) : [];
+    this._asistCargada = fecha; this._asistMarca = guardado.marca || ''; this._asistPrevios = previos.length;
+    // Se cruza por cédula sin puntos o por nombre: con la cédula escrita distinto, una falta volvía a salir presente.
+    const porCed = {}, porNom = {}, usados = new Set(), poner = (p, r, orden) => {
+      this._asistRegistros[this._cedKey(p.cedula) || this._normNombre(p.nombre)] = { nombre: p.nombre, cedula: p.cedula || '', rango: p.rango || 'BOMBERO', orden, estado: r ? r.estado : '', observacion: r ? String(r.observacion || '') : '', guardado: !!r };
+    };
+    previos.forEach(r => { const c = this._cedKey(r.cedula), n = this._normNombre(r.nombre); if (c) porCed[c] = r; if (n) porNom[n] = r; });
+    personal.forEach((p, ix) => {
+      const r = porCed[this._cedKey(p.cedula)] || porNom[this._normNombre(p.nombre)];
+      if (r) usados.add(r);
+      poner(p, r, p.orden !== undefined && p.orden !== null ? Number(p.orden) : ix + 1);
+    });
+    // Quien ya no está activo sigue en los domingos a los que perteneció.
+    previos.filter(r => !usados.has(r)).forEach((r, i) => poner(r, r, 90000 + i));
+    const pend = (await this._asistBorradoresLeer())[fecha];
+    if (!vigente()) return;
+    if (llevar) { this._asistAplicar(llevar); await this._asistQuitarBorrador(antes); }
+    else if (pend) {
+      const n = pend.soloFotos ? 0 : pend.registros.filter(r => r.estado && !r.quitado).length, f = Object.values(pend.fotos || {}).filter(Boolean).length;
+      const que = [n && (n === 1 ? 'una persona marcada' : n + ' personas marcadas'), f && (f === 1 ? 'una foto' : f + ' fotos')].filter(Boolean).join(' y ') || 'los datos de la reunión';
+      if (await this._confirmarAsync('<b>Quedó algo sin guardar del ' + app._esc(this._fechaCorta(fecha)) + '</b><br><br>En este teléfono hay ' + que + '. ¿Seguir con eso?', 'Seguir', 'Empezar de nuevo')) { if (vigente()) this._asistAplicar(pend); }
+      else await this._asistQuitarBorrador(fecha);
+      if (!vigente()) return;
+    }
+    botones(true);
+    this._renderEncargadosDomingo(); this._asistPintarFotos(); this._renderAsistencia();
+    if (previos.length) this._pedir({ accion: 'listarAsistenciaDomingo', fecha, fotosV2: true, adminEmail: this.usuario.email }, 60000).then(d => {
+      if (vigente() && d.ok) { this._asistFotosYa = d.fotosLabeled || {}; this._asistPintarFotos(); }
+    }).catch(() => {});
+  },
+
+  _asistCabecera(c) {
+    const campos = { tipoReunion: 'asistTipoReunion', tema: 'asistTema', lugarReunion: 'asistLugar', comandanteGuardia: 'asistComandanteGuardia' }, r = {};
+    for (const k in campos) {
+      const el = document.getElementById(campos[k]); if (!el) continue;
+      if (c) {
+        const val = String(c[k] || '');
+        if (el.options && val && ![...el.options].some(o => o.value === val)) el.add(new Option(val, val));   // un tipo que ya no está en la lista no se borra
+        el.value = val;
+      }
+      r[k] = el.value;
+    }
+    return r;
+  },
+
+  // ─── Lo marcado, guardado en el teléfono ───────────────────────────────────
+  _asistPorGuardar() { return !!this._asistDirty || Object.values(this._asistFotos || {}).some(Boolean); },
+  _asistCambio() { clearTimeout(this._tAsist); this._tAsist = setTimeout(() => this._asistGuardarBorrador(), 500); },
+  _asistCopia() {
+    return { ts: Date.now(), soloFotos: !this._asistDirty, registros: Object.values(this._asistRegistros).map(r => ({ ...r })), cab: this._asistCabecera(), encargados: this._asistEncargados.slice(), fotos: { ...this._asistFotos } };
+  },
+  async _asistBorradoresLeer() {
+    if (!this._asistBorradores) { try { this._asistBorradores = await DB.obtenerConfig('asistencia_borrador') || {}; } catch (e) { return {}; } }
+    return this._asistBorradores;
+  },
+  async _asistGuardarBorrador() {
+    clearTimeout(this._tAsist);
+    if (!this._asistCargada || !this._asistPorGuardar()) return true;
+    try {
+      const b = this._asistBorradores || await this._asistBorradoresLeer();
+      b[this._asistCargada] = this._asistCopia();
+      Object.keys(b).sort((x, y) => b[y].ts - b[x].ts).slice(3).forEach(k => delete b[k]);
+      await DB.guardarConfig('asistencia_borrador', b);
+      return true;
+    } catch (e) { return false; }
+  },
+  async _asistQuitarBorrador(fecha) {
+    clearTimeout(this._tAsist);
+    const b = await this._asistBorradoresLeer();
+    delete b[fecha];
+    try { await DB.guardarConfig('asistencia_borrador', b); } catch (e) {}
+  },
+  _asistAplicar(b) {
+    if (!b.soloFotos) {
+      b.registros.forEach(r => {
+        const ya = this._buscarAsistExistente(r.cedula, r.nombre);
+        if (ya) Object.assign(ya.entry, { estado: r.estado, observacion: r.observacion, motivo: r.motivo, quitado: r.quitado });
+        else if (r.estado) this._asistRegistros[this._cedKey(r.cedula) || this._normNombre(r.nombre)] = { ...r, guardado: false };
       });
-    }catch(e){cont.innerHTML='<div style="color:#c00;padding:10px;">Error: '+app._esc(e.message)+'</div>';return;}
-    this._renderAsistencia(fecha);
+      this._asistCabecera(b.cab || {}); this._asistEncargados = (b.encargados || []).slice(0, 8); this._asistDirty = true;
+    }
+    this._asistFotos = { ...(b.fotos || {}) };
   },
 
   // v5.81: categoría jerárquica para el llamado a lista.
@@ -9548,122 +10267,111 @@ ${anexo}`;
     return 2;
   },
 
-  _ROTULOS_CAT: ['🎖️ OFICIALES', '🪖 SUBOFICIALES', '🚒 BOMBEROS', '🎓 ASPIRANTES'],
+  _ROTULOS_CAT: ['Oficiales', 'Suboficiales', 'Bomberos', 'Aspirantes'],
 
-  _renderAsistencia(fecha) {
+  _renderAsistencia() {
     const cont = document.getElementById('asistListaPersonal');
     if (!cont) return;
-    // v5.81: llamado a lista por rangos (Oficiales → Suboficiales → Bomberos →
-    // Aspirantes) y, dentro de cada rango, por el orden de fila de la hoja
-    // Personal_CBVI. Antes Object.values() ordenaba por cédula numérica.
-    const lista = Object.values(this._asistRegistros).sort((a, b) => {
-      const ca = this._catRango(a.rango), cb = this._catRango(b.rango);
-      if (ca !== cb) return ca - cb;
-      return (a.orden || 999999) - (b.orden || 999999);
-    });
-    const filaHTML = (p) => {
-      const key = String(p.cedula || p.nombre || '').replace(/"/g, '&quot;');
-      const conExcusa = p.estado === 'AUSENTE_EXCUSA';
-      return '<div class="ops-attendance-row" data-row="'+key+'" style="padding:8px;border-bottom:1px solid #f0f0f0;">'
-        + '<div style="display:flex;align-items:center;justify-content:space-between;">'
-        + '<div style="flex:1;"><div style="font-size:14px;font-weight:600;">'+app._esc(p.nombre||'(sin nombre)')+'</div>'
-        + '<div style="font-size:11px;color:#999;">CC: '+app._esc(p.cedula||'-')+'</div></div>'
-        + '<select data-k="'+key+'" data-n="'+app._esc(p.nombre||'')+'" onchange="app._setAsistencia(this.dataset.k,this.dataset.n,this.value)" '
-        + 'style="padding:5px 8px;border:1px solid #ddd;border-radius:6px;font-size:12px;background:'+(p.estado==='PRESENTE'?'#e8f5e9':p.estado==='AUSENTE_EXCUSA'?'#fff8e1':'#ffebee')+'">'
-        + '<option value="PRESENTE" '+(p.estado==='PRESENTE'?'selected':'')+'>Presente</option>'
-        + '<option value="AUSENTE_EXCUSA" '+(p.estado==='AUSENTE_EXCUSA'?'selected':'')+'>C/excusa</option>'
-        + '<option value="AUSENTE_SIN_EXCUSA" '+(p.estado==='AUSENTE_SIN_EXCUSA'?'selected':'')+'>Sin excusa</option>'
-        + '</select>'
-        + '<button data-k="'+key+'" onclick="app._quitarAsistencia(this.dataset.k)" style="background:none;border:none;color:#c00;font-size:16px;cursor:pointer;padding:4px;margin-left:4px;">X</button>'
-        + '</div>'
-        // v5.81: observación de la excusa visible y editable con un toque
-        + (conExcusa
-          ? '<div data-k="'+key+'" onclick="app._editarObsExcusa(this.dataset.k)" style="margin-top:5px;background:#fff8e1;border:1px dashed #e6a23c;border-radius:6px;padding:5px 8px;font-size:12px;color:#8a5a00;cursor:pointer;">'
-            + (p.observacion ? '📝 ' + app._esc(p.observacion) : '📝 <em>Toca aquí para escribir la observación de la excusa…</em>')
-            + '</div>'
-          : '')
-        + '</div>';
-    };
-    let cuerpo = '';
-    if (lista.length === 0) {
-      cuerpo = '<div class="empty-state empty-compact" style="color:#999;font-size:13px;text-align:center;padding:10px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-personnel" xlink:href="#empty-personnel" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin personal cargado aun</div>';
-    } else {
-      const conteo = [0,0,0,0];
-      lista.forEach(p => { conteo[this._catRango(p.rango)]++; });
-      let catPrev = -1;
-      for (const p of lista) {
-        const c = this._catRango(p.rango);
-        if (c !== catPrev) {
-          cuerpo += '<div class="ops-roster-heading" style="margin:12px 0 4px;padding:6px 10px;background:#1e8449;color:#fff;border-radius:8px;font-size:12px;font-weight:700;letter-spacing:.5px;">'
-            + this._ROTULOS_CAT[c] + ' (' + conteo[c] + ')</div>';
-          catPrev = c;
-        }
-        cuerpo += filaHTML(p);
-      }
-    }
-    cont.innerHTML = '<div style="font-size:12px;color:#555;margin-bottom:10px;">Registrando asistencia para el <strong>'+fecha+'</strong></div>'
-      + cuerpo
-      + '<div style="position:relative;margin-top:10px;">'
-      + '<input type="text" id="asistBuscar" placeholder="Buscar y agregar bombero..." autocomplete="off" '
-      + 'style="width:100%;padding:10px;border:1px solid #1e8449;border-radius:8px;font-size:14px;box-sizing:border-box;" '
-      + 'oninput="app.buscarPersonalAsistencia(this.value)">'
-      + '<div id="asistSugerencias" style="display:none;position:absolute;top:100%;left:0;right:0;background:#fff;border:1px solid #ddd;border-radius:8px;z-index:100;box-shadow:0 4px 12px rgba(0,0,0,.15);max-height:180px;overflow-y:auto;"></div>'
-      + '</div>';
+    // v5.81: llamado a lista por rangos y, dentro de cada rango, por el orden de fila de la hoja Personal_CBVI.
+    const lista = Object.entries(this._asistRegistros).sort(([, a], [, b]) => (this._catRango(a.rango) - this._catRango(b.rango)) || ((a.orden || 999999) - (b.orden || 999999)));
+    const conteo = [0, 0, 0, 0]; let previa = -1;
+    lista.forEach(([, p]) => { conteo[this._catRango(p.rango)]++; });
+    const f = this._asistCargada, dia = this._fechaCorta(f), n = this._asistPrevios;
+    const [ojo, estado] = this._asistSinRed ? [1, 'Sin señal. Esta es la última lista de personal guardada en el teléfono. Puede marcar; para guardar necesita señal.']
+      : n ? [0, dia + ': ya está guardado con ' + (n === 1 ? 'una unidad' : n + ' unidades') + '. Lo que cambie aquí lo corrige.']
+      : new Date(f + 'T12:00:00').getDay() ? [1, 'Ojo: ' + dia + ' no es domingo. Si lo guarda, cuenta como uno más y se duplican las horas de quienes deben.']
+      : [0, dia + ': todavía no está registrado.'];
+    cont.innerHTML = '<p class="' + (ojo ? 'aviso-ambar' : 'asi-estado') + '">' + app._esc(estado) + '</p><div id="asistCuenta" class="asi-cuenta"></div>'
+      + (lista.length ? lista.map(([k, p]) => {
+          const c = this._catRango(p.rango), titulo = c !== previa ? '<h4 class="ops-roster-heading asi-rango">' + this._ROTULOS_CAT[c] + ' (' + conteo[c] + ')</h4>' : '';
+          previa = c;
+          return titulo + this._asistFila(k);
+        }).join('') : '<p class="act-cuenta">No hay personal activo en la base. Agréguelo con el buscador o con el botón de abajo.</p>')
+      + '<div class="asi-buscar"><label for="asistBuscar">¿Falta alguien en la lista?</label><input type="text" id="asistBuscar" placeholder="Escriba el nombre" autocomplete="off" oninput="app.buscarPersonalAsistencia(this.value)"><div id="asistSugerencias" class="asi-sug" hidden></div></div>';
+    this._asistContar();
   },
 
-  _quitarAsistencia(key) {
-    delete this._asistRegistros[key];
-    this._asistDirty = true;   // v6.33
-    const fecha = document.getElementById('asistFecha').value;
-    this._renderAsistencia(fecha);
+  _asistFila(key) {
+    const p = this._asistRegistros[key], k = app._esc(key), nom = app._esc(p.nombre || '(sin nombre)');
+    if (p.quitado) return '<div class="ops-attendance-row asi-fila asi-fuera" data-row="' + k + '"><span>' + nom + ' no queda en este domingo.</span><button type="button" class="btn-linea" data-k="' + k + '" onclick="app._quitarAsistencia(this.dataset.k,false)">Deshacer</button></div>';
+    const b = (v, t) => '<button type="button" class="asi-' + t.toLowerCase() + '" aria-pressed="' + (p.estado === v) + '" data-k="' + k + '" data-e="' + v + '" onclick="app._setAsistencia(this.dataset.k,this.dataset.e)">' + t + '</button>';
+    return '<div class="ops-attendance-row asi-fila" data-row="' + k + '"><div class="asi-nombre"><b>' + nom + '</b>' + (this._cedKey(p.cedula) ? '<span>CC ' + app._esc(p.cedula) + '</span>' : '<span class="asi-sin">Falta la cédula: no se le contará la sanción</span>') + '</div>'
+      + '<div class="asi-botones" role="group" aria-label="Asistencia de ' + nom + '">' + b('PRESENTE', 'Presente') + b('AUSENTE_EXCUSA', 'Excusa') + b('AUSENTE_SIN_EXCUSA', 'Falta')
+      + '<button type="button" class="asi-mas" aria-label="Nota de ' + nom + ' o quitar de la lista" data-k="' + k + '" onclick="app._editarObsExcusa(this.dataset.k)">⋯</button></div>'
+      + (p.observacion || p.estado === 'AUSENTE_EXCUSA' ? '<button type="button" class="asi-nota" data-k="' + k + '" onclick="app._editarObsExcusa(this.dataset.k)">' + (p.observacion ? app._esc(p.observacion) : 'Sin motivo. Toque para escribirlo') + '</button>' : '') + '</div>';
+  },
+
+  _asistPintarFila(key, foco) {
+    const fila = [...document.querySelectorAll('#asistListaPersonal [data-row]')].find(x => x.dataset.row === key);
+    if (!fila) return;
+    fila.outerHTML = this._asistFila(key);
+    if (foco) { const b = [...document.querySelectorAll('#asistListaPersonal [data-row] button')].find(x => x.dataset.k === key && (foco === true || x.dataset.e === foco)); if (b) try { b.focus({ preventScroll: true }); } catch (e) {} }
+    this._asistContar();
+  },
+
+  _asistContar() {
+    const caja = document.getElementById('asistCuenta');
+    if (!caja) return;
+    const l = Object.values(this._asistRegistros).filter(r => !r.quitado), n = v => l.filter(r => (r.estado || '') === v).length, faltan = n(''), cab = document.getElementById('header');
+    if (cab) caja.style.top = cab.offsetHeight + 'px';
+    caja.innerHTML = '<div role="status"><span>Presentes <b>' + n('PRESENTE') + '</b></span><span>Excusa <b>' + n('AUSENTE_EXCUSA') + '</b></span><span>Faltas <b>' + n('AUSENTE_SIN_EXCUSA') + '</b></span></div>'
+      + (faltan ? '<button type="button" class="btn-linea" onclick="app._asistLosDemas()">' + (faltan === l.length ? 'Marcar a todos como presentes' : 'Marcar presente' + (faltan === 1 ? ' a quien falta' : 's a los ' + faltan + ' que faltan')) + '</button>' : '');
+  },
+
+  _asistLosDemas() {
+    Object.values(this._asistRegistros).forEach(r => { if (!r.quitado && !r.estado) r.estado = 'PRESENTE'; });
+    this._asistDirty = true; this._asistCambio();
+    const y = window.scrollY; this._renderAsistencia(); window.scrollTo(0, y);
+  },
+
+  // Se quita con la opción de deshacer en el mismo lugar: antes una X pequeña lo sacaba sin preguntar.
+  _quitarAsistencia(key, quitar = true) {
+    const r = this._asistRegistros[key];
+    if (!r) return;
+    r.quitado = quitar;
+    this._asistDirty = true; this._asistCambio();
+    this._asistPintarFila(key, true);
   },
 
   _buscarAsistTimer: null,
   buscarPersonalAsistencia(q) {
     clearTimeout(this._buscarAsistTimer);
-    const sug = document.getElementById('asistSugerencias');
-    if (!q || q.trim().length < 1) { sug.style.display = 'none'; return; }
-    sug.innerHTML = '<div style="padding:8px 12px;color:#999;font-size:13px;">Buscando...</div>'; sug.style.display = 'block';
+    const sug = document.getElementById('asistSugerencias'), texto = String(q || '').trim();
+    if (!sug) return;
+    if (!texto) { sug.hidden = true; return; }
+    const aviso = t => { sug.innerHTML = '<p>' + app._esc(t) + '</p>'; sug.hidden = false; };
+    aviso('Buscando…');
     this._buscarAsistTimer = setTimeout(async () => {
-      try {
-        const resp = await fetch(URL_BACKEND, {
-          method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ accion: 'buscarPersonalCBVI', q: q.trim() })
-        });
-        const data = await resp.json();
-        if (!data.ok || !data.resultados.length) { sug.style.display = 'none'; return; }
-        sug.innerHTML = data.resultados.map(per =>
-          `<div onclick='app.agregarAsistente(${JSON.stringify(per).replace(/'/g,"&#39;")})'
-            style="padding:9px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;font-size:13px;">
-            <strong>${app._esc(per.nombre)}</strong> <span style="color:#666;font-size:12px;">CC: ${app._esc(per.cedula)}</span>
-          </div>`
-        ).join('');
-        sug.style.display = 'block';
-      } catch(e) { sug.style.display = 'none'; }
+      let data = null;
+      try { data = await this._pedir({ accion: 'buscarPersonalCBVI', q: texto }, 20000); } catch (e) {}
+      const campo = document.getElementById('asistBuscar');
+      if (!campo || campo.value.trim() !== texto) return;   // ya escribió otra cosa
+      if (!data || !data.ok) { aviso('No se pudo buscar. Revise la señal.'); return; }
+      if (!data.resultados.length) { aviso('Nadie con ese nombre. Si es nuevo, use el botón de abajo para agregarlo.'); return; }
+      // I10: los datos van en data-*, nunca dentro del onclick (un nombre preparado podía ejecutar código).
+      sug.innerHTML = data.resultados.map(per => '<button type="button" data-n="' + app._esc(per.nombre || '') + '" data-c="' + app._esc(per.cedula || '') + '" data-r="' + app._esc(per.rango || '') + '" onclick="app.agregarAsistente({nombre:this.dataset.n,cedula:this.dataset.c,rango:this.dataset.r})"><b>' + app._esc(per.nombre || '') + '</b><span>' + (per.cedula ? 'CC ' + app._esc(per.cedula) : 'Sin cédula en la base') + '</span></button>').join('');
+      sug.hidden = false;
     }, 400);
   },
 
   agregarAsistente(p) {
-    const _sug = document.getElementById('asistSugerencias'); if (_sug) _sug.style.display = 'none';
-    const _bus = document.getElementById('asistBuscar'); if (_bus) _bus.value = '';
-    const fecha = document.getElementById('asistFecha').value;
     const ced = String(p.cedula || '').trim();
-    // v5.72/v5.73: dedup ROBUSTO por cédula O nombre normalizado + aviso claro si
-    // la cédula ya pertenece a OTRA persona (cédula duplicada en la base).
+    // v5.72/v5.73: se cruza por cédula O nombre, con aviso si la cédula ya pertenece a OTRA persona.
     const exist = this._buscarAsistExistente(ced, p.nombre);
     if (exist) {
-      this._renderAsistencia(fecha);
+      if (exist.entry.quitado) { exist.entry.quitado = false; this._asistDirty = true; this._asistCambio(); }
+      this._renderAsistencia();
       this._avisarAsistExistente(exist, ced, p.nombre);
       this._flashAsistItem(exist.key);
       return;
     }
-    const key = ced || p.nombre;
-    // v5.81: conserva el rango (para el grupo correcto) y lo pone al final de
-    // su categoría (orden alto = después de los que vienen de la hoja).
-    this._asistRegistros[key] = { nombre: p.nombre, cedula: ced, rango: p.rango || 'BOMBERO', orden: this._sigOrdenAsist(), estado: 'PRESENTE' };
+    const key = this._cedKey(ced) || this._normNombre(p.nombre);
+    this._asistRegistros[key] = { nombre: p.nombre, cedula: ced, rango: p.rango || 'BOMBERO', orden: this._sigOrdenAsist(), estado: 'PRESENTE', observacion: '' };
     this._asistDirty = true;   // v6.33
-    this._renderAsistencia(fecha);
+    this._asistCambio();
+    this._renderAsistencia();
     this._flashAsistItem(key);
+    this.toast('Se agregó como presente a ' + p.nombre, 'exito');
   },
 
   // v5.81: orden incremental para los agregados a mano — quedan al final de su
@@ -9741,12 +10449,12 @@ ${anexo}`;
     const correo = (document.getElementById('asistNuevoCorreo').value || '').trim();
     const rango  = (document.getElementById('asistNuevoRango').value || 'BOMBERO');
     if (!nombre || !cedula) { this.toast('Nombre y cédula son obligatorios', 'error'); return; }
-    const key = cedula || nombre;
+    if (!this._asistCargada) { this.toast('Primero espere a que cargue la lista de ese domingo', 'error'); return; }
+    const key = this._cedKey(cedula) || this._normNombre(nombre);
     // v5.73: dedup robusto + aviso claro si la cédula ya es de otra persona.
     const _yaAsist = this._buscarAsistExistente(cedula, nombre);
     if (_yaAsist) {
-      const fechaR = document.getElementById('asistFecha').value;
-      this._renderAsistencia(fechaR);
+      this._renderAsistencia();
       this._avisarAsistExistente(_yaAsist, cedula, nombre);
       this._flashAsistItem(_yaAsist.key);
       return;
@@ -9767,7 +10475,8 @@ ${anexo}`;
 
       // Sumarlo a la lista del domingo actual (Presente)
       // v5.81: con rango y orden para que caiga en su grupo del llamado a lista
-      this._asistRegistros[key] = { nombre, cedula, rango, orden: this._sigOrdenAsist(), estado: 'PRESENTE' };
+      this._asistRegistros[key] = { nombre, cedula, rango, orden: this._sigOrdenAsist(), estado: 'PRESENTE', observacion: '' };
+      this._asistDirty = true; this._asistCambio();
       // Disponible en autocompletar de inmediato
       // v5.98: se agrega a la lista VIGENTE (la que viene de la hoja), no a la
       // semilla del código. En el próximo arranque llega ya desde Personal_CBVI.
@@ -9783,8 +10492,8 @@ ${anexo}`;
       const form = document.getElementById('asistFormNuevoBombero');
       if (form) form.style.display = 'none';
 
-      const fecha = document.getElementById('asistFecha').value;
-      this._renderAsistencia(fecha);
+      this._renderAsistencia();
+      this._flashAsistItem(key);
       this.toast('✅ ' + nombre + (d.yaExiste ? ' (ya existía)' : ' registrado'), 'exito');
     } catch (e) {
       this.toast('Sin conexión. Intenta de nuevo con internet.', 'error');
@@ -9793,118 +10502,113 @@ ${anexo}`;
     });
   },
 
-  _setAsistencia(key, nombre, estado) {
-    // v5.81: se conserva la entrada existente (rango, orden, observación) —
-    // antes se reemplazaba el objeto entero y se perdían esos campos.
-    const e = this._asistRegistros[key] || { nombre, cedula: key };
-    e.estado = estado;
-    this._asistRegistros[key] = e;
-    this._asistDirty = true;   // v6.33: hay marcado sin guardar (guard al salir)
-    // cambiar color del select
-    const fecha = document.getElementById('asistFecha') ? document.getElementById('asistFecha').value : '';
-    const cont = document.getElementById('asistListaPersonal');
-    let sel = null;
-    try { sel = cont ? cont.querySelector('select[data-k="' + (window.CSS && CSS.escape ? CSS.escape(String(key)) : String(key)) + '"]') : null; } catch (er) {}
-    if (sel) sel.style.background = estado==='PRESENTE'?'#e8f5e9':estado==='AUSENTE_EXCUSA'?'#fff8e1':'#ffebee';
-    // v5.81 (punto 4): al marcar C/excusa se pide la observación AL INSTANTE
-    if (estado === 'AUSENTE_EXCUSA') {
-      this._editarObsExcusa(key);
-    } else if (e.observacion) {
-      // Si se corrige el estado (ya no es excusa), la observación de la excusa
-      // se limpia para no guardar un motivo que ya no aplica.
-      e.observacion = '';
-      this._renderAsistencia(fecha);
-    }
-  },
-
-  // v5.81 (punto 4): cuadro propio (I4: nada de prompt() nativo) para escribir
-  // o corregir la observación de una excusa ANTES de subir la asistencia.
-  _editarObsExcusa(key) {
+  _setAsistencia(key, estado) {
     const e = this._asistRegistros[key];
     if (!e) return;
-    const viejo = document.getElementById('_obsExcModal');
-    if (viejo) viejo.remove();
-    const modal = document.createElement('div');
-    modal.id = '_obsExcModal';
-    modal.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.55);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px;';
-    modal.className = 'cbvi-modal-js';   // v6.11: sin esto ninguna regla CSS lo alcanza
-    modal.innerHTML = '<div style="background:#fff;border-radius:16px;padding:20px;max-width:340px;width:100%;box-shadow:0 8px 32px rgba(0,0,0,0.3);">'
-      + '<div style="font-size:15px;font-weight:700;color:#e65100;margin-bottom:4px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg> Excusa de ' + app._esc(e.nombre || '') + '</div>'
-      + '<div style="font-size:12px;color:#777;margin-bottom:10px;">Escribe el motivo de la excusa (queda guardado con la asistencia).</div>'
-      + '<textarea id="_obsExcTxt" rows="3" placeholder="Ej: incapacidad médica, viaje, trabajo..." style="width:100%;padding:10px;border:1px solid #ddd;border-radius:8px;font-size:14px;box-sizing:border-box;resize:vertical;"></textarea>'
-      + '<div style="display:flex;gap:10px;margin-top:12px;">'
-      + '<button id="_obsExcOmitir" style="flex:1;padding:12px;background:#f5f5f5;color:#333;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:14px;">Sin observación</button>'
-      + '<button id="_obsExcGuardar" style="flex:1;padding:12px;background:#1e8449;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:14px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M4 3h13l3 3v15H4zM8 3v6h8V3M8 21v-7h8v7"/></svg> Guardar</button>'
-      + '</div></div>';
+    // El motivo es de la excusa: si se corrige el estado no se guarda, pero vuelve si fue un toque equivocado.
+    if (e.estado === 'AUSENTE_EXCUSA' && estado !== e.estado) { e.motivo = e.observacion; e.observacion = ''; }
+    const pedir = estado === 'AUSENTE_EXCUSA' && e.estado !== estado && !e.motivo;
+    if (estado === 'AUSENTE_EXCUSA' && !e.observacion) e.observacion = e.motivo || '';
+    e.estado = estado;
+    this._asistDirty = true;   // v6.33: hay marcado sin guardar
+    this._asistCambio();
+    this._asistPintarFila(key, estado);
+    if (pedir) this._editarObsExcusa(key, true);   // v5.81: el motivo se pide al instante
+  },
+
+  // Ventana de una persona: motivo de la excusa con un toque, nota libre o quitarla de este domingo.
+  _editarObsExcusa(key, recien) {
+    const r = this._asistRegistros[key];
+    if (!r) return;
+    const excusa = r.estado === 'AUSENTE_EXCUSA', modal = document.createElement('div');
+    modal.className = 'cbvi-modal-js asi-ventana';
+    modal.innerHTML = '<div role="dialog" aria-modal="true" aria-label="' + (excusa ? 'Motivo de la excusa' : 'Nota') + '"><h3>' + (excusa ? 'Excusa de ' : '') + app._esc(r.nombre || '') + '</h3>'
+      + (excusa ? '<div class="asi-motivos">' + ['Trabajo', 'Incapacidad médica', 'Viaje', 'Calamidad familiar', 'Turno en la estación', 'Estudio'].map(m => '<button type="button" class="btn-linea" data-motivo="' + m + '">' + m + '</button>').join('') + '</div>' : '')
+      + '<label>' + (excusa ? 'Otro motivo o más detalles' : 'Nota') + '<textarea rows="3" maxlength="300"></textarea></label>'
+      + '<button type="button" class="btn-linea lleno" data-ok>Guardar</button><button type="button" class="btn-linea" data-no>Cancelar</button>'
+      + (recien ? '' : '<button type="button" class="btn-linea rojo" data-quitar>Quitar de este domingo</button>') + '</div>';
     document.body.appendChild(modal);
-    const txt = modal.querySelector('#_obsExcTxt');
-    txt.value = e.observacion || '';
-    setTimeout(() => { try { txt.focus(); } catch (er) {} }, 50);
-    const cerrar = () => { try { app._cerrarModalJS(modal); } catch (er) {} };
-    const fecha = document.getElementById('asistFecha') ? document.getElementById('asistFecha').value : '';
-    modal.querySelector('#_obsExcOmitir').onclick = () => { cerrar(); this._renderAsistencia(fecha); this._flashAsistItem(key); };
-    modal.querySelector('#_obsExcGuardar').onclick = () => {
-      e.observacion = (txt.value || '').trim();
-      this._asistDirty = true;   // v6.33: la observación es un cambio sin guardar
-      cerrar();
-      this._renderAsistencia(fecha);
-      this._flashAsistItem(key);
-    };
+    const txt = modal.querySelector('textarea'), cerrar = () => app._cerrarModalJS(modal);
+    const guardar = t => { r.observacion = t.trim(); this._asistDirty = true; this._asistCambio(); cerrar(); this._asistPintarFila(key, true); };
+    txt.value = r.observacion || '';
+    modal.querySelectorAll('[data-motivo]').forEach(b => { b.onclick = () => guardar(b.dataset.motivo + (txt.value.trim() && txt.value.trim() !== r.observacion ? '. ' + txt.value.trim() : '')); });
+    modal.querySelector('[data-ok]').onclick = () => guardar(txt.value);
+    modal.querySelector('[data-no]').onclick = cerrar;
+    const quitar = modal.querySelector('[data-quitar]');
+    if (quitar) quitar.onclick = () => { cerrar(); this._quitarAsistencia(key); };
   },
 
   async guardarAsistencia(btn) {
-    // v5.63 (BUG doble click): bloqueo mientras se guarda
-    if (this._guardandoAsistencia) return;
-    const fecha = document.getElementById('asistFecha').value;
-    if (!fecha) { this.toast('Selecciona la fecha', 'error'); return; }
-    const registros = Object.values(this._asistRegistros);
-    if (!registros.length) { this.toast('Agrega personal primero', 'error'); return; }
-    /* v6.09: SOLO USUARIO + PIN, sin la contraseña de administrador.
-       El celular de la estación lo comparten los tres turnos y la contraseña es
-       de la comandancia: pedirla para anotar la asistencia de un domingo obligaba
-       a repartirla. Ahora firma quien está de turno con su PIN personal, que
-       además deja constancia de QUIÉN anotó (la contraseña, al ser una sola para
-       todos, no decía nada de eso). El backend lo exige de verdad: registrarAsistencia
-       pasó a _esGuardiaConPin en v6.00. */
-    const _firmaOk = await this._exigirFirma();
-    if (!_firmaOk) return;
-    const tipoReunion = document.getElementById('asistTipoReunion') ? document.getElementById('asistTipoReunion').value : '';
-    const tema = document.getElementById('asistTema') ? document.getElementById('asistTema').value : '';
-    const lugarReunion = document.getElementById('asistLugar') ? document.getElementById('asistLugar').value : '';
+    if (this._guardandoAsistencia) return;   // v5.63: doble toque
+    const fecha = document.getElementById('asistFecha').value, F = f => app._esc(this._fechaCorta(f)), N = l => l.map(r => app._esc(r.nombre)).join(', ');
+    if (!fecha) { this.toast('Elija la fecha del domingo', 'error'); return; }
+    if (fecha !== this._asistCargada) { this.toast('Espere a que cargue la lista de esa fecha', 'error'); return; }
+    const inst = document.getElementById('asistEncargadoBuscar');   // un nombre escrito y sin tocar de la lista se perdía
+    if (inst && inst.value.trim()) { this._agregarEncargadoDomingo(inst.value); inst.value = ''; }
+    const todos = Object.values(this._asistRegistros), registros = todos.filter(r => r.estado && !r.quitado), con = v => registros.filter(r => r.estado === v), sin = todos.filter(r => !r.estado && !r.quitado), fuera = todos.filter(r => r.quitado && r.guardado);
+    if (!registros.length) { this.toast('Marque primero quién vino y quién faltó', 'error'); return; }
+    if (!this._asistPorGuardar()) { this.toast('No hay cambios por guardar', 'info'); return; }
     this._guardandoAsistencia = true;
-    let _htmlBtnAsist = '';
-    if (btn) { _htmlBtnAsist = btn.innerHTML; btn.disabled = true; btn.style.opacity='0.65'; btn.innerHTML='<span class="ld-sirena"></span> Guardando asistencia...'; }
-    this.toast('⏳ Guardando asistencia...', 'info');
     try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          accion: 'registrarAsistencia', fecha, registros, replaceAll: true,
-          tipoReunion, tema, lugarReunion,
-          encargados: (this._asistEncargados || []).slice(0, 8),
-          comandanteGuardia: document.getElementById('asistComandanteGuardia') ? document.getElementById('asistComandanteGuardia').value : '',
-          fotos: this._asistFotos || {},
-          adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || ''
-        })
-      });
-      const data = await resp.json();
-      if (!data.ok) {
-        if (data.error === 'No autorizado') {
-          this._adminPwdSession = null; // limpiar para reintentar
-          throw new Error('Contraseña incorrecta. Intenta de nuevo.');
+      await this._conBloqueo(btn, 'Guardando…', async () => {
+        await this._asistGuardarBorrador();
+        const cab = this._asistCabecera(), faltas = con('AUSENTE_SIN_EXCUSA'), linea = (t, l) => l.length ? '<br>' + t + ' (' + l.length + '): ' + N(l) + '.' : '';
+        if (this._asistDirty && !(await this._confirmarAsync('<b>Asistencia del ' + F(fecha) + '</b><br><br>Presentes: ' + con('PRESENTE').length + '. Con excusa: ' + con('AUSENTE_EXCUSA').length + '.'
+          + (faltas.length ? linea('<b>Faltaron sin excusa</b>', faltas) : '<br>Nadie faltó sin excusa.') + linea('<b>Sin marcar, no quedan en la lista</b>', sin) + linea('<b>Se quitan de este domingo</b>', fuera)
+          + (this._asistEncargados.length ? '<br>Encargados: ' + this._asistEncargados.map(x => app._esc(x)).join(', ') + '.' : ''), 'Guardar', 'Volver a la lista'))) return;
+        // v6.09: SOLO usuario + PIN, sin la contraseña de administrador: el celular lo comparten los turnos y así consta quién anotó.
+        if (!(await this._exigirFirma())) return;
+        const quien = { adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' };
+        const enviar = mas => this._ventanaEnvio({ titulo: this._asistDirty ? 'Guardando la asistencia…' : 'Subiendo las fotos…', tarea: async paso => {
+          const notas = [];
+          if (this._asistDirty) {
+            let d;
+            try {
+              d = await this._pedir({ accion: 'registrarAsistencia', fecha, replaceAll: true, registros: registros.map(r => ({ nombre: r.nombre, cedula: r.cedula, estado: r.estado, observacion: r.observacion || '' })),
+                ...cab, encargados: (this._asistEncargados || []).slice(0, 8), marca: this._asistMarca, idCliente: this._asistRecibo, ...quien, ...mas }, 90000);
+            } catch (e) { return { ok: false, titulo: 'No hubo respuesta', texto: ['Lo que marcó sigue en este teléfono.', 'Cuando tenga señal, toque Guardar otra vez: no se repite.'] }; }
+            if (d.noEsDomingo || d.cambio) return { sinAviso: true, pregunta: d };
+            if (!d.ok) { if (/no autorizado/i.test(d.error || '')) this._borrarFirma(); return { ok: false, titulo: 'No se guardó', texto: [d.error, 'Lo que marcó sigue en este teléfono.'] }; }
+            this._asistMarca = d.marca || ''; this._asistPrevios = registros.length;
+            this._asistDirty = d.recalcOk === false;   // si no se recalcularon las sanciones, se deja guardar otra vez
+            todos.forEach(r => { r.guardado = !!r.estado && !r.quitado; });
+            if (d.recalcOk === false) notas.push('Las horas de sanción no se actualizaron. Toque Guardar otra vez para recalcularlas.');
+            if ((d.sinCedula || []).length) notas.push('No se les cuenta la sanción porque no tienen cédula en la base: ' + d.sinCedula.join(', ') + '.');
+          }
+          const faltan = await this._asistSubirFotos(fecha, { ...cab, ...quien }, paso);
+          if (faltan) notas.push((faltan === 1 ? 'Falta una foto' : 'Faltan ' + faltan + ' fotos') + ' por subir. Toque Guardar otra vez: lo demás ya quedó.');
+          return { ok: !faltan && !this._asistDirty, titulo: 'Asistencia guardada', texto: [this._fechaCorta(fecha) + ': ' + registros.length + (registros.length === 1 ? ' unidad.' : ' unidades.'), ...notas], guardada: true };
+        } });
+        let r = await enviar({});
+        if (r.pregunta && r.pregunta.noEsDomingo) {
+          if (!(await this._confirmarAsync('<b>' + F(fecha) + ' no es domingo</b><br><br>Si lo guarda, cuenta como un domingo más y se duplican las horas de quienes deben. ¿Guardarlo así?', 'Sí, guardar', 'No, revisar la fecha'))) return;
+          r = await enviar({ confirmarFecha: true });
         }
-        throw new Error(data.error);
-      }
-      const ausentes = registros.filter(r => r.estado === 'AUSENTE_SIN_EXCUSA').length;
-      this._asistFotos = { inicio:null, medio:null, fin:null, f4:null, f5:null, f6:null };
-      this._asistDirty = false;   // v6.33: ya quedó guardado en el servidor
-      this.toast('✅ Asistencia guardada — ' + ausentes + ' ausentes sin excusa', 'exito');
-      setTimeout(() => this.cargarPantallaAsistencia(), 1000);
-    } catch(e) { this.toast('Error: ' + e.message, 'error'); }
-    finally {
-      this._guardandoAsistencia = false;
-      if (btn) { btn.disabled = false; btn.style.opacity=''; btn.innerHTML = _htmlBtnAsist; }
+        if (r.pregunta && r.pregunta.cambio) {
+          if (!(await this._confirmarAsync('<b>Este domingo ya lo guardó otra persona</b><br><br>Si lo reemplaza, queda solo lo que marcó en este teléfono.', 'Reemplazar', 'Ver lo que guardó'))) { this._asistDirty = false; this._asistFotos = {}; this._asistCargada = ''; await this.cargarListaAsistencia(true); return; }
+          r = await enviar({ confirmado: true, confirmarFecha: true });
+        }
+        if (!r.guardada) return;
+        if (this._asistPorGuardar()) await this._asistGuardarBorrador(); else await this._asistQuitarBorrador(fecha);
+        this._asistPintarFotos(); this._renderAsistencia();
+        this.cargarPantallaAsistencia();
+      });
+    } finally { this._guardandoAsistencia = false; }
+  },
+
+  // Las fotos van después de la lista y de a una: si la señal se corta, la asistencia ya quedó y solo se repite lo que faltó.
+  async _asistSubirFotos(fecha, datos, paso) {
+    const van = Object.keys(this._asistFotos).filter(k => this._asistFotos[k]);
+    let faltan = 0;
+    for (let i = 0; i < van.length; i++) {
+      const k = van[i];
+      paso('Subiendo la foto ' + (i + 1) + ' de ' + van.length + '…');
+      try {
+        const d = await this._pedir({ accion: 'registrarAsistencia', soloFotos: true, fecha, fotos: { [k]: this._asistFotos[k] }, ...datos }, 90000);
+        if (d.ok && !(d.fotosFallidas || []).length) { this._asistFotosYa[k] = this._asistFotos[k]; this._asistFotos[k] = null; } else faltan++;
+      } catch (e) { return faltan + van.length - i; }   // sin red no se insiste con las demás
     }
+    return faltan;
   },
 
   async verAsistenciaDomingo(fecha) {
@@ -9922,20 +10626,16 @@ ${anexo}`;
     m.innerHTML =
       '<div style="background:#fff;border-radius:16px;padding:26px 18px;max-width:460px;margin:auto;text-align:center;">'
       + '<div class="ld-sirena-g" style="margin:0 auto;"></div>'
-      + '<div style="margin-top:12px;font-weight:700;color:var(--navy);font-size:14px;">Abriendo asistencia del ' + app._esc(fecha) + '…</div>'
+      + '<div style="margin-top:12px;font-weight:700;color:var(--navy);font-size:14px;">Abriendo asistencia del ' + app._esc(this._fechaCorta(fecha)) + '…</div>'
       + '<div style="font-size:12px;color:#999;margin-top:4px;">Espera un momento</div>'
       + '</div>';
     document.body.appendChild(m);
     m.onclick = (e) => { if (e.target === m) m.remove(); };
     try {
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'listarAsistenciaDomingo', fecha })
-      });
-      const data = await resp.json();
+      const data = await this._pedir({ accion: 'listarAsistenciaDomingo', fecha, sinFotos: true }, 45000);
+      if (!m.isConnected) return;
       if (!data.ok) { m.remove(); this.toast('No se pudo cargar el domingo', 'error'); return; }
       const regs = data.registros || [];
-      const fotos = data.fotos || [];
       const pres = regs.filter(r => r.estado === 'PRESENTE');
       const exc  = regs.filter(r => r.estado === 'AUSENTE_EXCUSA');
       const sin  = regs.filter(r => r.estado === 'AUSENTE_SIN_EXCUSA');
@@ -9949,9 +10649,9 @@ ${anexo}`;
                       : '<div style="color:#999;font-size:12px;padding:4px;">Ninguno</div>')
         + '</div>';
 
-      const fotosHTML = fotos.length
+      const fotosHTML = fotos => fotos.length
         ? '<div style="margin-top:12px;"><div style="font-weight:700;font-size:13px;color:#1a5276;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg> Fotos del domingo</div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:6px;">'
-          + fotos.map(f => '<img src="'+f+'" style="width:100%;border-radius:6px;border:1px solid #eee;">').join('') + '</div></div>'
+          + fotos.map(f => '<img alt="Foto del domingo" src="'+app._esc(f)+'" style="width:100%;border-radius:6px;border:1px solid #eee;">').join('') + '</div></div>'
         : '';
 
       // v5.58: notificación de sanciones de los inasistentes sin excusa
@@ -9981,8 +10681,8 @@ ${anexo}`;
       m.innerHTML =
         '<div style="background:#fff;border-radius:16px;padding:18px;max-width:460px;margin:auto;">'
         + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">'
-        +   '<div style="font-weight:700;font-size:16px;color:#1e8449;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> '+fecha+'</div>'
-        +   '<button onclick="document.getElementById(\'_domModal\').remove()" style="background:none;border:none;font-size:22px;cursor:pointer;color:#999;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>'
+        +   '<div style="font-weight:700;font-size:16px;color:#1e8449;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 14h3M14 14h3M7 18h3"/></svg> '+app._esc(this._fechaCorta(fecha))+'</div>'
+        +   '<button onclick="document.getElementById(\'_domModal\').remove()" aria-label="Cerrar" style="min-width:44px;min-height:44px;background:none;border:none;font-size:22px;cursor:pointer;color:#555;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>'
         + '</div>'
         + (regs[0] && regs[0].tipoReunion ? '<div style="font-size:13px;color:#555;">'+app._esc(regs[0].tipoReunion)+(regs[0].tema?' — '+app._esc(regs[0].tema):'')+'</div>' : '')
         + (_enc.length ? '<div style="font-size:12px;color:#555;margin-top:4px;">Encargados: <strong>'+_enc.map(n=>app._esc(n)).join(', ')+'</strong></div>' : '')
@@ -9995,16 +10695,22 @@ ${anexo}`;
         + grupo('🔴 SIN EXCUSA (acumulan sanción)', sin, '#c00', '#ffebee')
         + grupo('🟡 CON EXCUSA', exc, '#e65100', '#fff8e1')
         + grupo('✅ PRESENTES', pres, '#1e8449', '#e8f5e9')
-        + fotosHTML
+        + '<div id="_domFotos" role="status" style="font-size:14px;color:#3d4850;margin-top:12px;">Buscando las fotos…</div>'
         + sancHTML
         + (esAdm
             ? '<div style="display:flex;gap:8px;margin-top:14px;">'
-              + '<button data-f="'+fecha+'" onclick="document.getElementById(\'_domModal\').remove();app.editarDomingo(this.dataset.f)" style="flex:1;background:#1a5276;color:#fff;border:none;border-radius:8px;padding:10px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg> Editar</button>'
-              + '<button data-f="'+fecha+'" onclick="app.eliminarDomingo(this.dataset.f)" style="flex:1;background:#c00;color:#fff;border:none;border-radius:8px;padding:10px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></svg> Eliminar</button>'
+              + '<button data-f="'+app._esc(fecha)+'" onclick="document.getElementById(\'_domModal\').remove();app.editarDomingo(this.dataset.f)" style="flex:1;background:#1a5276;color:#fff;border:none;border-radius:8px;padding:10px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg> Corregir</button>'
+              + '<button data-f="'+app._esc(fecha)+'" onclick="app.eliminarDomingo(this.dataset.f)" style="flex:1;background:#c00;color:#fff;border:none;border-radius:8px;padding:10px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></svg> Eliminar</button>'
               + '</div>'
             : '')
         + '</div>';
-    } catch(e) { m.remove(); this.toast('Error: ' + e.message, 'error'); }
+      const caja = m.querySelector('#_domFotos');
+      this._pedir({ accion: 'listarAsistenciaDomingo', fecha, fotosV2: true }, 60000).then(d => {
+        if (!d.ok) throw new Error();
+        const l = d.fotosLabeled || {};
+        caja.innerHTML = fotosHTML(['inicio', 'medio', 'fin', 'f4', 'f5', 'f6'].map(k => l[k]).filter(Boolean));
+      }).catch(() => { caja.textContent = 'Las fotos no cargaron. Ábralo otra vez cuando tenga señal.'; });
+    } catch(e) { m.remove(); this.toast('No se pudo abrir el domingo. Revise la señal.', 'error'); }
   },
 
   // v5.90: modal propio (invariante I4 — nada de prompt() nativo, falla en el
@@ -10147,8 +10853,8 @@ ${anexo}`;
           return '<span style="background:#ff9800;color:#fff;border-radius:4px;padding:1px 6px;font-size:10px;font-weight:700;margin-left:6px;">🗣️ VERBAL</span>';
         return '';
       };
-      cont.innerHTML = reglaHTML + sanc.map((s,i) => {
-        const uid = 'deu_' + i;
+      const tarjeta = s => {
+        const uid = 'deu_' + sanc.indexOf(s);
         return '<div style="background:#fff;border-radius:12px;margin-bottom:10px;overflow:hidden;border-left:4px solid #c00;">'
           + '<div data-uid="'+uid+'" data-ced="'+app._esc(s.cedula||'')+'" data-nom="'+app._esc(s.nombre||'')+'" data-hp="'+app._esc(String(s.horasPendientes||''))+'" onclick="app._toggleDeudorAccordion(this.dataset.uid,this.dataset.ced,this.dataset.nom,this.dataset.hp)" style="padding:12px 14px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;">'
           + '<div><strong>'+app._esc(s.nombre||'')+'</strong>'+badge(s)+'<div style="font-size:12px;color:#666;margin-top:2px;">CC: '+app._esc(s.cedula||'-')+'</div></div>'
@@ -10156,7 +10862,9 @@ ${anexo}`;
           + '</div>'
           + '<div id="'+uid+'_det" style="display:none;padding:0 14px 14px;border-top:1px solid #f5f5f5;"></div>'
           + '</div>';
-      }).join('');
+      };
+      const activos = sanc.filter(s => !s.retirado), retirados = sanc.filter(s => s.retirado);
+      cont.innerHTML = reglaHTML + activos.map(tarjeta).join('') + (retirados.length ? '<h3 style="margin:18px 0 4px;font-size:16px;">Retirados con horas pendientes (' + retirados.length + ')</h3><p style="margin:0 0 10px;font-size:14px;color:#3d4850;">Ya no están activos en la base de personal. No reciben avisos ni cuentan en el Inicio.</p>' + retirados.map(tarjeta).join('') : '');
       this._animarEntradaLista(cont);   // v6.36: las tarjetas de deudor entran escalonadas
     } catch(e) { cont.innerHTML = '<div style="color:#c00;padding:20px;">Error: ' + e.message + '</div>'; }
   },
@@ -10211,6 +10919,7 @@ ${anexo}`;
       cont.innerHTML = '<div style="text-align:center;padding:40px;"><div style="font-size:40px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div><div style="color:#999;margin-top:10px;">Solo administradores pueden ver la operatividad</div></div>';
       return;
     }
+    if (!this._operAnio) this._operAnio = String(new Date().getFullYear());   // sin año, "Todo el año" sumaba todos los años
     cont.innerHTML = this._skeleton(1) + this._skeleton(4, 'linea');
     try {
       const resp = await fetch(URL_BACKEND, {
@@ -10393,6 +11102,7 @@ ${anexo}`;
 
       ${totalSancion > 0 ? '<div style="background:#ffebee;border-radius:10px;padding:12px;margin-bottom:10px;border-left:4px solid #c00;"><div style="font-weight:700;color:#c00;">⚠️ '+totalSancion+' unidad(es) con sanciones pendientes</div></div>' : ''}
 
+      ${this._operStats && this._operStats.actividadesPorRevisar > 0 ? '<div class="aviso-ambar"><p>' + (this._operStats.actividadesPorRevisar === 1 ? 'Hay una actividad con las horas por revisar.' : 'Hay ' + this._operStats.actividadesPorRevisar + ' actividades con las horas por revisar.') + '</p><button type="button" class="btn-linea" onclick="app.irA(this.dataset.ir)" data-ir="pantallaListaActividades">Revisar horas</button></div>' : ''}
       <div class="ops-rank ops-rank-emergency" style="background:#fff;border-radius:12px;padding:14px;margin-bottom:10px;">
         <div style="font-weight:700;color:#c0392b;margin-bottom:8px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M6 17h12l-1-8a5 5 0 0 0-10 0zM4 20h16M12 2v2M3 8l2 1M21 8l-2 1"/></svg> Ranking Emergencias</div>
         ${rankList(topEmerg,'rk_emerg',p=>p.emergencias,'emerg.','#c0392b')}
@@ -10445,7 +11155,7 @@ ${anexo}`;
       ? Math.round(p.domingosPresente/(p.domingosPresente+p.domingosAusente)*100) : 0;
     const colorAlerta = (p.tipoAlerta==='RETIRO'||p.tipoAlerta==='DESERCION')?'#c00':p.tipoAlerta==='LLAMADO_ESCRITO'?'#e65100':p.tipoAlerta==='LLAMADO_VERBAL'?'#ff9800':null;
     const nom = String(p.nombre||'');
-    const uid = 'u_'+nom.replace(/[^a-zA-Z]/g,'').substring(0,12);
+    const uid = 'u_'+this._operData.indexOf(p);   // por posición: dos nombres que empiezan igual compartían el detalle
     const maxEmerg = this._operData.reduce((m,x)=>Math.max(m,Number(x.emergencias)||0),0);
     const maxHoras = this._operData.reduce((m,x)=>Math.max(m,Number(x.horasActividades)||0),0);
     const maxDomingos = this._operData.reduce((m,x)=>Math.max(m,Number(x.domingosPresente)||0),0);
@@ -10464,7 +11174,7 @@ ${anexo}`;
       +'<div style="font-size:10px;color:#c0392b;text-decoration:underline;">Ver emerg.</div>'+this._grafBarra(Number(p.emergencias)||0,maxEmerg,'#c0392b')+'</div>'
       +'<div class="ops-unit-metric" style="background:#f0f8f4;border-radius:8px;padding:8px;text-align:center;cursor:pointer;" data-tipo="activ" data-uid="'+uid+'" data-nom="'+encodeURIComponent(nom)+'" data-ced="'+encodeURIComponent(String(p.cedula||''))+'" onclick="app._expandirDetalle(this.dataset.tipo,this.dataset.uid,decodeURIComponent(this.dataset.nom),decodeURIComponent(this.dataset.ced))">'
       +'<div style="font-size:18px;font-weight:700;color:#1e8449;">'+this._r1(p.horasActividades)+'h</div>'
-      +'<div style="font-size:10px;color:#1e8449;text-decoration:underline;">Ver activ.</div>'+this._grafBarra(Number(p.horasActividades)||0,maxHoras,'#1e8449')+'</div>'
+      +'<div style="font-size:10px;color:#1e8449;text-decoration:underline;">Ver activ.</div>'+(p.horasPorRevisar>0?'<div class="ops-por-revisar">'+this._r1(p.horasPorRevisar)+'h por revisar</div>':'')+this._grafBarra(Number(p.horasActividades)||0,maxHoras,'#1e8449')+'</div>'
       +'<div class="ops-unit-metric" style="background:#fef9f0;border-radius:8px;padding:8px;text-align:center;cursor:pointer;" data-tipo="domin" data-uid="'+uid+'" data-nom="'+encodeURIComponent(nom)+'" data-ced="'+encodeURIComponent(String(p.cedula||''))+'" onclick="app._expandirDetalle(this.dataset.tipo,this.dataset.uid,decodeURIComponent(this.dataset.nom),decodeURIComponent(this.dataset.ced))">'
       +'<div style="font-size:18px;font-weight:700;color:#e67e22;">'+p.domingosPresente+'</div>'
       +'<div style="font-size:10px;color:#e67e22;text-decoration:underline;">Ver dom.</div>'+this._grafBarra(Number(p.domingosPresente)||0,maxDomingos,'#e67e22')+'</div>'
@@ -10835,6 +11545,11 @@ ${anexo}`;
   },
 
   _pedirOperador(contexto) {
+    if (!this._firmando) this._firmando = this._ventanaOperador(contexto).finally(() => { this._firmando = null; });
+    return this._firmando;
+  },
+
+  _ventanaOperador(contexto) {
     return new Promise((resolve) => {
       // v6.32: entrar al Panel de Administrador es cosa de administrador, no
       // de guardia — "¿quién está de guardia?" confundía porque los guardias
@@ -10940,8 +11655,9 @@ ${anexo}`;
     document.getElementById('_modConfirm').onclick = () => { app._cerrarModalJS(modal); onConfirmar(); };
   },
 
-  async eliminarActividad(id, tipo) {
-    this._confirmarAccion('\u00BFEliminar actividad "'+tipo+'"?', async () => {
+  async eliminarActividad(id) {
+    const a = (this._listaActividades || []).find(x => String(x.id) === String(id)) || {}, n = Number(a.numUnidades) || 0;
+    this._confirmarAccion('¿Eliminar ' + app._esc([a.tipo || 'esta actividad', this._fechaCorta(a.fecha)].filter(Boolean).join(', ')) + '?' + (n ? ' Se borran las horas de ' + n + (n === 1 ? ' persona.' : ' personas.') : ''), async () => {
       if (!this._eliminandoIds) this._eliminandoIds = new Set();
       if (this._eliminandoIds.has(id)) return; // v5.64 (BUG 2): anti doble-click
       this._eliminandoIds.add(id);
@@ -10961,7 +11677,7 @@ ${anexo}`;
   },
 
   async eliminarDomingo(fecha) {
-    this._confirmarAccion('\u00BFEliminar asistencia del '+fecha+'?', async () => {
+    this._confirmarAccion('\u00BFEliminar la asistencia del ' + app._esc(this._fechaCorta(fecha)) + '?', async () => {
       if (!this._eliminandoFechas) this._eliminandoFechas = new Set();
       if (this._eliminandoFechas.has(fecha)) return; // v5.64 (BUG 2): anti doble-click
       this._eliminandoFechas.add(fecha);
@@ -10975,7 +11691,7 @@ ${anexo}`;
            La contraseña de comandancia NO se guarda en la sesión a propósito: se
            pide cada vez. Si se cacheara, quedaría viva en el celular de la
            guardia y el candado no serviría para nada. */
-        const _pwdCom = await this._pedirTexto('🎖️ Contraseña de COMANDANCIA<div style="font-size:11px;font-weight:400;color:#666;margin-top:6px;">Borrar un domingo completo borra la asistencia de todas las unidades de ese día y recalcula las sanciones. Para corregirlo sin borrarlo, usa Editar (✏️).</div>',
+        const _pwdCom = await this._pedirTexto('🎖️ Contraseña de COMANDANCIA<div style="font-size:11px;font-weight:400;color:#666;margin-top:6px;">Borrar un domingo completo borra la asistencia de todas las unidades de ese día y recalcula las sanciones. Para corregirlo sin borrarlo, use Corregir.</div>',
           { tipo:'password', placeholder:'Contraseña de comandancia', boton:'Borrar domingo' });
         if (!_pwdCom || !_pwdCom.trim()) { this.toast('Cancelado — borrar un domingo lo autoriza solo la comandancia','info'); return; }
         this.toast('Eliminando...','info');
@@ -10984,7 +11700,10 @@ ${anexo}`;
         const d=await r.json();
         if(!d.ok)throw new Error(d.error);
         this.toast('\u2705 Domingo eliminado','exito');
-        setTimeout(()=>this.cargarPantallaAsistencia(),800);
+        await this._asistQuitarBorrador(fecha);
+        if (this._asistCargada === fecha) { this._asistDirty = false; this._asistFotos = {}; this._asistCargada = ''; if (this.pantallaActual === 'pantallaAsistencia') this.cargarListaAsistencia(true); }
+        const ventana = document.getElementById('_domModal'); if (ventana) ventana.remove();
+        if (this.pantallaActual === 'pantallaListaActividades') this.cargarListaActividades(); else this.cargarPantallaAsistencia();
       }catch(e){this.toast('Error: '+e.message,'error');}
       finally { this._eliminandoFechas.delete(fecha); }
     });
@@ -11668,58 +12387,51 @@ ${anexo}`;
           headers:{'Content-Type':'text/plain;charset=utf-8'},
           body: JSON.stringify({ accion:'buscarPersonalCBVI', q:q.trim() }) });
         const data = await resp.json();
-        if (!data.ok || !data.resultados.length) { sug.style.display='none'; return; }
-        const _modoEnc = inputId === 'asistEncargadoBuscar' ? 'registro' : (inputId === '_ednEncargadoBuscar' ? 'edicion' : '');
-        sug.innerHTML = data.resultados.map(per => {
-          const _accion = _modoEnc
-            ? 'app._agregarEncargadoDomingo(\''+_modoEnc+'\',this.dataset.n);document.getElementById(this.dataset.inp).value=\'\';document.getElementById(this.dataset.sug).style.display=\'none\';'
-            : 'document.getElementById(this.dataset.inp).value=this.dataset.n;document.getElementById(this.dataset.inp).dataset.ced=this.dataset.c;document.getElementById(this.dataset.sug).style.display=\'none\';';
+        const _esEnc = inputId === 'asistEncargadoBuscar', _hay = (data.ok && data.resultados) || [];
+        if (!_inpAC || _inpAC.value !== q) return;   // ya escribió otra cosa o ya eligió
+        if (!_hay.length && !_esEnc) { sug.style.display='none'; return; }
+        // Un instructor de afuera no está en la base: se agrega tal como se escribió.
+        const _afuera = _esEnc && !_hay.some(per => this._normNombre(per.nombre) === this._normNombre(q)) ? [{ nombre: q.trim().toUpperCase(), afuera: true }] : [];
+        sug.innerHTML = _hay.concat(_afuera).map(per => {
+          const _accion = _esEnc
+            ? 'app._agregarEncargadoDomingo(this.dataset.n);document.getElementById(this.dataset.inp).value=\'\';document.getElementById(this.dataset.sug).style.display=\'none\';'
+            : 'document.getElementById(this.dataset.inp).value=this.dataset.n;document.getElementById(this.dataset.inp).dataset.ced=this.dataset.c;document.getElementById(this.dataset.sug).style.display=\'none\';' + (inputId === 'asistComandanteGuardia' ? 'app._asistEscribio();' : '');
           return '<div data-n="'+app._esc(per.nombre||'')+'" data-c="'+app._esc(per.cedula||'')+'" data-inp="'+inputId+'" data-sug="'+sugId+'" '
             +'onclick="'+_accion+'" '
-            +'style="padding:10px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;font-size:14px;">'+app._esc(per.nombre||'')
-            +'<span style="color:#999;font-size:11px;margin-left:6px;">CC:'+app._esc(per.cedula||'-')+'</span></div>';
+            +'style="padding:10px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;font-size:14px;">'+(per.afuera ? 'Agregar “'+app._esc(per.nombre)+'”, que no es de la estación' : app._esc(per.nombre||'')
+            +'<span style="color:#555;font-size:12px;margin-left:6px;">CC '+app._esc(per.cedula||'-')+'</span>')+'</div>';
         }).join('');
         sug.style.display = 'block';
       } catch(e) { if(sug) sug.style.display='none'; }
     }, 350);
   },
 
-  _renderEncargadosDomingo(modo) {
-    const esEdicion = modo === 'edicion';
-    const lista = esEdicion ? (this._ednEncargados || []) : (this._asistEncargados || []);
-    const cont = document.getElementById(esEdicion ? '_ednEncargadosLista' : 'asistEncargadosLista');
-    const cuenta = document.getElementById(esEdicion ? '_ednEncargadosCuenta' : 'asistEncargadosCuenta');
+  _renderEncargadosDomingo() {
+    const lista = this._asistEncargados || [], cont = document.getElementById('asistEncargadosLista'), cuenta = document.getElementById('asistEncargadosCuenta');
     if (cuenta) cuenta.textContent = lista.length + '/8';
-    if (!cont) return;
-    cont.innerHTML = lista.length ? lista.map((nombre, i) =>
-      '<span style="display:inline-flex;align-items:center;gap:5px;background:#eef6f2;border:1px solid #b9d9c9;color:#185f43;border-radius:999px;padding:5px 8px 5px 10px;font-size:12px;font-weight:700;max-width:100%;">'
-      + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'+app._esc(nombre)+'</span>'
-      + '<button type="button" onclick="app._quitarEncargadoDomingo(\''+modo+'\','+i+')" aria-label="Quitar '+app._esc(nombre)+'" style="border:0;background:transparent;color:#8b1e2d;font-size:16px;line-height:1;padding:0;cursor:pointer;">×</button></span>'
-    ).join('') : '<span style="font-size:11px;color:#999;">Aún no hay encargados agregados.</span>';
+    if (cont) cont.innerHTML = lista.length ? lista.map((nombre, i) => '<span class="asi-enc"><span>' + app._esc(nombre) + '</span><button type="button" data-i="' + i + '" onclick="app._quitarEncargadoDomingo(Number(this.dataset.i))" aria-label="Quitar a ' + app._esc(nombre) + '">×</button></span>').join('')
+      : '<span style="font-size:14px;color:#3d4850;">Todavía no hay encargados.</span>';
   },
 
-  _agregarEncargadoDomingo(modo, nombre) {
-    const limpio = String(nombre || '').trim();
+  _agregarEncargadoDomingo(nombre) {
+    const limpio = String(nombre || '').trim().toUpperCase().replace(/\s+/g, ' ').slice(0, 80), lista = this._asistEncargados;
     if (!limpio) return;
-    const clave = modo === 'edicion' ? '_ednEncargados' : '_asistEncargados';
-    const lista = Array.isArray(this[clave]) ? this[clave] : (this[clave] = []);
-    if (lista.some(x => String(x).trim().toUpperCase() === limpio.toUpperCase())) {
-      this.toast('Ese encargado ya está agregado', 'info'); return;
-    }
+    if (lista.some(x => this._normNombre(x) === this._normNombre(limpio))) { this.toast('Ese encargado ya está agregado', 'info'); return; }
     if (lista.length >= 8) { this.toast('Máximo 8 encargados por domingo', 'error'); return; }
     lista.push(limpio);
-    if (modo !== 'edicion') this._asistDirty = true;
-    this._renderEncargadosDomingo(modo);
+    this._asistEscribio();
+    this._renderEncargadosDomingo();
   },
 
-  _quitarEncargadoDomingo(modo, indice) {
-    const clave = modo === 'edicion' ? '_ednEncargados' : '_asistEncargados';
-    const lista = Array.isArray(this[clave]) ? this[clave] : [];
-    if (indice < 0 || indice >= lista.length) return;
-    lista.splice(indice, 1);
-    if (modo !== 'edicion') this._asistDirty = true;
-    this._renderEncargadosDomingo(modo);
+  _quitarEncargadoDomingo(indice) {
+    if (!(indice >= 0 && indice < this._asistEncargados.length)) return;
+    this._asistEncargados.splice(indice, 1);
+    this._asistEscribio();
+    this._renderEncargadosDomingo();
   },
+
+  // Tipo, tema, lugar, guardia o encargados: también es un cambio por guardar.
+  _asistEscribio() { if (!this._asistCargada) return; this._asistDirty = true; this._asistCambio(); },
 
   // ── Editar actividad (admin) ──────────────────────────────────────────────
   // ══ EDITAR ACTIVIDAD COMPLETA (admin): texto + personal + fotos + recursos ══
@@ -11733,7 +12445,8 @@ ${anexo}`;
       const a = data.actividad;
       // Estado de edición (separado del flujo de "crear" para no romperlo)
       this._eaId = id;
-      this._eaPersonal = (a.personal||[]).map(p => ({ nombre:p.nombre, cedula:p.cedula||'', rango:p.rango||'BOMBERO', telefono:p.telefono||'', esEncargado:!!p.esEncargado }));
+      this._eaPersonal = (a.personal||[]).map(p => ({ nombre:p.nombre, cedula:p.cedula||'', rango:p.rango||'BOMBERO', telefono:p.telefono||'', esEncargado:!!p.esEncargado, horasPropias:p.horasPropias }));
+      this._eaMinAntes = Math.round((Number(a.duracion) || 0) * 60);
       this._eaRecursos = (a.recursos||[]).map(r => ({ tipo:r.tipo||'', codigo:r.codigo||'', responsable:r.responsable||'', responsableCedula:r.responsableCedula||'' }));
       this._eaFotosNuevas = { inicio:null, medio:null, fin:null, f4:null, f5:null, f6:null };  // null = no cambiada
       this._eaFotosActuales = { inicio:a.fotoInicio||'', medio:a.fotoMedio||'', fin:a.fotoFin||'', f4:a.fotoF4||'', f5:a.fotoF5||'', f6:a.fotoF6||'' };
@@ -11743,7 +12456,7 @@ ${anexo}`;
         '<div style="text-align:center;">'
         + '<div style="font-size:10px;color:#666;">'+lbl+'</div>'
         + '<div id="_eaFotoPrev'+k+'" style="width:90px;height:90px;border-radius:8px;border:1px solid #ddd;background:#f5f5f5 center/cover no-repeat;display:flex;align-items:center;justify-content:center;overflow:hidden;">'
-        + (src ? '<img src="'+src+'" style="width:100%;height:100%;object-fit:cover;">' : '<span style="font-size:22px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>')
+        + (src ? '<img src="'+esc(src)+'" style="width:100%;height:100%;object-fit:cover;">' : '<span style="font-size:22px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>')
         + '</div>'
         + '<label style="display:block;margin-top:4px;font-size:11px;color:#1a5276;cursor:pointer;text-decoration:underline;">Cambiar'
         +   '<input type="file" accept="image/*" style="display:none;" onchange="app._eaCargarFoto(\''+k+'\',this)"></label>'
@@ -11756,15 +12469,15 @@ ${anexo}`;
       modal.innerHTML = '<div style="background:#fff;border-radius:16px;padding:20px;max-width:440px;margin:auto;">'
         +'<div style="font-weight:700;font-size:16px;color:#1a5276;margin-bottom:14px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg> Editar Actividad</div>'
         +'<label style="font-size:12px;font-weight:700;">Tipo</label>'
-        +'<select id="_eaT" style="width:100%;padding:9px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-bottom:10px;box-sizing:border-box;">'+tipos.map(t=>'<option value="'+t+'"'+(a.tipo===t?' selected':'')+'>'+t+'</option>').join('')+'</select>'
+        +'<select id="_eaT" style="width:100%;padding:9px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-bottom:10px;box-sizing:border-box;">'+[a.tipo].filter(t=>t&&!tipos.includes(t)).concat(tipos).map(t=>'<option value="'+esc(t)+'"'+(a.tipo===t?' selected':'')+'>'+esc(t)+'</option>').join('')+'</select>'
         +'<label style="font-size:12px;font-weight:700;">Descripción</label>'
         +'<input type="text" id="_eaD" value="'+esc(a.descripcion)+'" style="width:100%;padding:9px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-bottom:10px;box-sizing:border-box;">'
         +'<label style="font-size:12px;font-weight:700;">Fecha</label>'
         +'<input type="date" id="_eaF" value="'+String(a.fecha||"").substring(0,10)+'" style="width:100%;padding:9px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-bottom:10px;box-sizing:border-box;">'
         +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">'
-        +'<div><label style="font-size:12px;font-weight:700;">Hora inicio</label><input type="time" id="_eaHI" value="'+(a.horaInicio||"")+'" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;box-sizing:border-box;"></div>'
-        +'<div><label style="font-size:12px;font-weight:700;">Hora fin</label><input type="time" id="_eaHF" value="'+(a.horaFin||"")+'" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;box-sizing:border-box;"></div>'
-        +'</div>'
+        +'<div><label style="font-size:12px;font-weight:700;">Hora inicio</label><input type="time" id="_eaHI" oninput="app._eaPintarDuracion()" value="'+esc(a.horaInicio||"")+'" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;box-sizing:border-box;"></div>'
+        +'<div><label style="font-size:12px;font-weight:700;">Hora fin</label><input type="time" id="_eaHF" oninput="app._eaPintarDuracion()" value="'+esc(a.horaFin||"")+'" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;box-sizing:border-box;"></div>'
+        +'</div><p id="_eaDur" class="act-cuenta" role="status"></p>'
         +'<label style="font-size:12px;font-weight:700;">Lugar</label>'
         +'<input type="text" id="_eaL" value="'+esc(a.lugar)+'" style="width:100%;padding:9px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-bottom:10px;box-sizing:border-box;">'
         +'<label style="font-size:12px;font-weight:700;">Modalidad</label>'
@@ -11825,7 +12538,7 @@ ${anexo}`;
         +'<button id="_eaGuard" style="flex:1;padding:12px;background:#1a5276;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M4 3h13l3 3v15H4zM8 3v6h8V3M8 21v-7h8v7"/></svg> Guardar</button>'
         +'</div></div>';
       document.body.appendChild(modal);
-      this._eaRenderPersonal();
+      this._eaPintarDuracion();
       this._eaRenderRecursos();
 
       modal.querySelector('#_eaCancel').onclick = () => { app._cerrarModalJS(modal); this._eaLimpiar(); };
@@ -11844,7 +12557,7 @@ ${anexo}`;
             lugar:document.getElementById('_eaL').value,
             novedades:document.getElementById('_eaN').value,
             modalidad:document.getElementById('_eaMod').value,
-            personal:this._eaPersonal,
+            personal:this._eaPersonal.map(p => Object.assign({}, p, { horasPropias: this._horasPropiasDe(p, this._eaMin) })),
             recursos:this._eaRecursos,
             adminEmail:this.usuario.email, adminPassword:this._adminPwdSession };
           // solo enviar las fotos que cambiaron
@@ -11859,7 +12572,7 @@ ${anexo}`;
           if(!d.ok)throw new Error(d.error);
           app._cerrarModalJS(modal);
           this._eaLimpiar();
-          this.toast('✅ Actividad actualizada','exito');
+          this.toast(d.fotosFaltaron ? 'Se guardó, pero faltaron ' + d.fotosFaltaron + ' fotos: súbalas otra vez' : 'Actividad actualizada', d.fotosFaltaron ? 'error' : 'exito');
           setTimeout(()=>this.cargarListaActividades(),800);
         }catch(e){this.toast('Error: '+e.message,'error');}
         });
@@ -11888,17 +12601,15 @@ ${anexo}`;
 
   _eaRenderPersonal() {
     const cont = document.getElementById('_eaPersonalLista');
-    if (!cont) return;
-    if (!this._eaPersonal.length) { cont.innerHTML = '<div class="empty-state empty-compact" style="color:#999;font-size:12px;text-align:center;padding:6px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-personnel" xlink:href="#empty-personnel" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin personal</div>'; return; }
-    cont.innerHTML = this._eaPersonal.map((p,i) => {
-      const enc = !!p.esEncargado;
-      return '<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 8px;background:'+(enc?'#fff8e1':'#f8f8f8')+';border-radius:8px;margin-bottom:4px;">'
-        +'<div><strong style="font-size:13px;">'+app._esc(p.nombre)+'</strong>'+(enc?' (ENCARGADO)':'')+'<div style="font-size:11px;color:#666;">CC: '+app._esc(p.cedula||'-')+' | '+app._esc(p.rango)+'</div></div>'
-        +'<div style="display:flex;gap:4px;">'
-        +'<button data-i="'+i+'" onclick="app._eaToggleEncargado(+this.dataset.i)" title="Encargado" style="background:none;border:none;font-size:18px;cursor:pointer;opacity:'+(enc?'1':'0.25')+';">&#11088;</button>'
-        +'<button data-i="'+i+'" onclick="app._eaQuitarPersonal(+this.dataset.i)" style="background:none;border:none;color:#c00;font-size:16px;cursor:pointer;">&#x2715;</button>'
-        +'</div></div>';
-    }).join('');
+    if (cont) cont.innerHTML = this._eaPersonal.map((p, i) => this._filaPersona(p, i, this._eaMin, '_eaToggleEncargado', '_eaTiempo', '_eaQuitarPersonal')).join('') || '<p class="act-cuenta">Sin personal: agregue a alguien.</p>';
+  },
+
+  _eaTiempo(i, v) { this._eaPersonal[i].horasPropias = v === '' ? '' : +v; },
+
+  _eaPintarDuracion() {
+    const v = id => document.getElementById(id).value, m = this._eaMin = this._minutosActividad(v('_eaHI'), v('_eaHF')), antes = this._eaMinAntes;
+    document.getElementById('_eaDur').textContent = (m ? 'Dura ' + this._textoDuracion(m) + '. ' : 'Sin horas no se cuentan a nadie. ') + this._punto(this._rangoHoras(v('_eaHI'), v('_eaHF'))) + (antes && antes !== m ? ' Antes eran ' + this._textoDuracion(antes) + '.' : '');
+    this._eaRenderPersonal();
   },
 
   _eaToggleEncargado(i) {
@@ -11919,8 +12630,9 @@ ${anexo}`;
         const resp = await fetch(URL_BACKEND,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({accion:'buscarPersonalCBVI',q:q.trim()})});
         const data = await resp.json();
         if (!data.ok || !data.resultados.length) { sug.innerHTML='<div class="empty-state empty-compact" style="padding:8px 12px;color:#999;font-size:12px;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-search" xlink:href="#empty-search" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin resultados</div>'; return; }
-        sug.innerHTML = data.resultados.map(per =>
-          '<div onclick=\'app._eaAddPersonal('+JSON.stringify(per).replace(/'/g,"&#39;")+')\' style="padding:9px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;font-size:13px;"><strong>'+app._esc(per.nombre||'')+'</strong> <span style="color:#666;font-size:12px;">CC: '+app._esc(per.cedula||'-')+'</span></div>'
+        this._eaHallados = data.resultados;
+        sug.innerHTML = data.resultados.map((per, i) =>
+          '<div role="button" tabindex="0" data-i="'+i+'" onclick="app._eaAddPersonal(app._eaHallados[+this.dataset.i])" style="min-height:44px;box-sizing:border-box;padding:11px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;font-size:13px;"><strong>'+app._esc(per.nombre||'')+'</strong> <span style="color:#666;font-size:12px;">CC: '+app._esc(per.cedula||'-')+'</span></div>'
         ).join('');
         sug.style.display='block';
       } catch(e) { sug.style.display='none'; }
@@ -11930,8 +12642,7 @@ ${anexo}`;
   _eaAddPersonal(p) {
     document.getElementById('_eaSugerencias').style.display='none';
     document.getElementById('_eaBuscarPersonal').value='';
-    const ya = p.cedula ? this._eaPersonal.find(x=>x.cedula===p.cedula) : this._eaPersonal.find(x=>x.nombre.toUpperCase()===(p.nombre||'').toUpperCase());
-    if (ya) { this.toast(p.nombre+' ya está','error'); return; }
+    if (this._eaPersonal.some(x => this._mismaPersona(x, p))) { this.toast(p.nombre+' ya está','error'); return; }
     this._eaPersonal.push({ nombre:p.nombre, cedula:p.cedula||'', rango:p.rango||'BOMBERO', telefono:p.telefono||'', esEncargado:false });
     this._eaRenderPersonal();
   },
@@ -11975,300 +12686,66 @@ ${anexo}`;
   _eaQuitarRecurso(i) { this._eaRecursos.splice(i,1); this._eaRenderRecursos(); },
 
   // ── Editar domingo (admin) ────────────────────────────────────────────────
-  async editarDomingo(fecha) {
-    this.toast('Cargando...','info');
-    try {
-      const resp=await fetch(URL_BACKEND,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},
-        body:JSON.stringify({accion:'listarAsistenciaDomingo',fecha})});
-      const data=await resp.json();
-      if(!data.ok)throw new Error(data.error||'Error');
-      const regs=data.registros; if(!regs.length){this.toast('Sin registros','error');return;}
-      /* v6.00: la lista pasa a ser MUTABLE para poder agregar personas. Antes
-         era un regs.map() fijo: solo se editaban los que ya estaban guardados,
-         así que para sumar a alguien había que borrar el domingo entero y
-         recrearlo a mano (34 estados reescritos). Se copia cada registro para
-         no mutar la respuesta del servidor. */
-      this._ednRegs = regs.map(r => Object.assign({}, r));
-      this._ednNuevos = {};   // cédulas agregadas en esta edición (se pueden quitar)
-      this._ednEncargados = Array.isArray(regs[0].encargados) ? regs[0].encargados.slice(0, 8) : [];
-      const grd=regs[0].comandanteGuardia||'';
-      const tipoActual=regs[0].tipoReunion||''; const temaActual=regs[0].tema||''; const lugarActual=regs[0].lugarReunion||'';
-      const sts={'PRESENTE':'Presente','AUSENTE_EXCUSA':'C/excusa','AUSENTE_SIN_EXCUSA':'Sin excusa'};
-      const tiposReunion=['Capacitación','Entrenamiento','Reunión ordinaria','Simulacro','Jornada comunitaria','Otra'];
-      const esc=(s)=>app._esc(s);
-
-      // v5.65 (BUG: fotos de domingo no editables): mismo patrón que Actividades
-      this._ednFotosNuevas = { inicio:null, medio:null, fin:null, f4:null, f5:null, f6:null };
-      const fl = data.fotosLabeled || {};
-      const fotoSlot = (k, lbl, src) =>
-        '<div style="text-align:center;">'
-        + '<div style="font-size:10px;color:#666;">'+lbl+'</div>'
-        + '<div id="_ednFotoPrev'+k+'" style="width:80px;height:80px;border-radius:8px;border:1px solid #ddd;background:#f5f5f5 center/cover no-repeat;display:flex;align-items:center;justify-content:center;overflow:hidden;">'
-        + (src ? '<img src="'+src+'" style="width:100%;height:100%;object-fit:cover;">' : '<span style="font-size:20px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>')
-        + '</div>'
-        + '<label style="display:block;margin-top:4px;font-size:11px;color:#1e8449;cursor:pointer;text-decoration:underline;">Cambiar'
-        +   '<input type="file" accept="image/*" style="display:none;" onchange="app._ednCargarFoto(\''+k+'\',this)"></label>'
-        + '</div>';
-
-      const modal=document.createElement('div');
-      modal.style.cssText='position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.6);z-index:9999;overflow-y:auto;padding:16px;';
-      // v6.00: las filas se pintan en _ednRenderFilas() para poder re-render al
-      // agregar a alguien. El bloque de búsqueda va justo encima de la lista.
-      const buscador='<div style="border-top:1px solid #eee;padding-top:10px;margin-bottom:8px;">'
-        +'<div style="font-size:12px;font-weight:700;color:#1e8449;margin-bottom:5px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M12 5v14M5 12h14"/></svg> Agregar persona a este domingo</div>'
-        +'<div style="position:relative;">'
-        +'<input type="text" id="_ednBuscar" autocomplete="off" placeholder="Escribe el nombre..." oninput="app._ednBuscarPersona(this.value)" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:13px;box-sizing:border-box;">'
-        +'<div id="_ednBuscarSug" style="display:none;position:absolute;top:100%;left:0;right:0;background:#fff;border:1px solid #ddd;border-radius:8px;z-index:100;box-shadow:0 4px 8px rgba(0,0,0,.1);max-height:150px;overflow-y:auto;"></div>'
-        +'</div>'
-        +'<div style="font-size:10px;color:#888;margin-top:4px;">Entra como <b>Presente</b>; cámbialo abajo si corresponde. Si no aparece, primero hay que darlo de alta en el personal.</div>'
-        +'</div>';
-      modal.innerHTML='<div style="background:#fff;border-radius:16px;padding:20px;max-width:420px;margin:auto;">'
-        +'<div style="font-weight:700;font-size:16px;color:#1e8449;margin-bottom:14px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg> Domingo '+fecha+'</div>'
-        +'<label style="font-size:12px;font-weight:700;">Tipo de reunión</label>'
-        +'<select id="_ednTipo" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;font-size:13px;margin-bottom:10px;box-sizing:border-box;">'
-        +'<option value="">Seleccionar...</option>'
-        +tiposReunion.map(t=>'<option value="'+t+'"'+(tipoActual===t?' selected':'')+'>'+t+'</option>').join('')
-        +'</select>'
-        +'<label style="font-size:12px;font-weight:700;">Tema tratado</label>'
-        +'<input type="text" id="_ednTema" value="'+esc(temaActual)+'" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;font-size:13px;margin-bottom:10px;box-sizing:border-box;">'
-        +'<label style="font-size:12px;font-weight:700;">Lugar</label>'
-        +'<input type="text" id="_ednLugar" value="'+esc(lugarActual)+'" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;font-size:13px;margin-bottom:10px;box-sizing:border-box;">'
-        +'<div style="margin-bottom:12px;">'
-        +'<label style="font-size:12px;font-weight:700;display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;"><span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 4-7 8-7s7 2 8 7"/></svg> Encargados / Instructores</span><span id="_ednEncargadosCuenta" style="font-size:11px;color:#777;font-weight:600;">0/8</span></label>'
-        +'<div id="_ednEncargadosLista" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:7px;"></div>'
-        +'<div style="position:relative;"><input type="text" id="_ednEncargadoBuscar" autocomplete="off" placeholder="Buscar y agregar encargado..." oninput="app._buscarAsistCampo(\'_ednEncargadoBuscar\',\'_ednEncargadoSug\',this.value)" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:13px;box-sizing:border-box;">'
-        +'<div id="_ednEncargadoSug" style="display:none;position:absolute;top:100%;left:0;right:0;background:#fff;border:1px solid #ddd;border-radius:8px;z-index:100;box-shadow:0 4px 8px rgba(0,0,0,.1);max-height:150px;overflow-y:auto;"></div></div>'
-        +'</div>'
-        +'<div style="margin-bottom:12px;"><label style="font-size:12px;font-weight:700;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M12 3 4 6v6c0 5 3 8 8 10 5-2 8-5 8-10V6z"/><path d="m8 12 3 3 5-6"/></svg> Guardia</label><div style="position:relative;">'
-        +'<input type="text" id="_ednG" value="'+esc(grd)+'" autocomplete="off" oninput="app._buscarAsistCampo(\'_ednG\',\'_ednGSug\',this.value)" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:6px;font-size:13px;box-sizing:border-box;">'
-        +'<div id="_ednGSug" style="display:none;position:absolute;top:100%;left:0;right:0;background:#fff;border:1px solid #ddd;border-radius:8px;z-index:100;box-shadow:0 4px 8px rgba(0,0,0,.1);max-height:150px;overflow-y:auto;"></div>'
-        +'</div></div>'
-        +'<div style="border-top:1px solid #eee;padding-top:10px;margin-bottom:6px;font-weight:700;font-size:13px;color:#1e8449;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg> Fotos de la reunión</div>'
-        +'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px;">'
-        + fotoSlot('inicio','Inicio',fl.inicio||'')
-        + fotoSlot('medio','Intermedio',fl.medio||'')
-        + fotoSlot('fin','Final',fl.fin||'')
-        + fotoSlot('f4','Foto 4',fl.f4||'')
-        + fotoSlot('f5','Foto 5',fl.f5||'')
-        + fotoSlot('f6','Foto 6',fl.f6||'')
-        +'</div>'
-        +buscador
-        +'<div style="font-size:12px;font-weight:700;margin-bottom:8px;color:#555;">Estado individual:</div>'
-        +'<div id="_ednFilas"></div>'
-        +'<div style="display:flex;gap:10px;margin-top:14px;">'
-        +'<button id="_ednCancel" style="flex:1;padding:12px;background:#f5f5f5;color:#333;border:none;border-radius:8px;font-weight:700;cursor:pointer;">Cancelar</button>'
-        +'<button id="_ednGuard" style="flex:1;padding:12px;background:#1e8449;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M4 3h13l3 3v15H4zM8 3v6h8V3M8 21v-7h8v7"/></svg> Guardar</button>'
-        +'</div></div>';
-      document.body.appendChild(modal);
-      this._renderEncargadosDomingo('edicion');
-      this._ednRenderFilas();
-      modal.querySelector('#_ednCancel').onclick=()=>app._cerrarModalJS(modal);
-      modal.querySelector('#_ednGuard').onclick=async()=>{
-        await this._conBloqueo(modal.querySelector('#_ednGuard'), 'Guardando...', async () => {
-        /* v6.09: corregir un domingo mal anotado es trabajo de la guardia, así
-           que va con usuario + PIN, sin la contraseña de la comandancia. Esto
-           manda registrarAsistencia con replaceAll:true, la MISMA acción que
-           usa el registro, así que ambas quedan cubiertas por _esGuardiaConPin.
-           Borrar el domingo entero es otra cosa y SÍ sigue pidiendo contraseña. */
-        const _firmaDN = await this._exigirFirma();
-        if(!_firmaDN) return;
-        // v6.00: volcar a memoria lo que está en pantalla (incluye las filas
-        // agregadas en esta edición) y mandar eso.
-        this._ednSync();
-        const newRegs=this._ednRegs;
-        const fotosPayload={};
-        ['inicio','medio','fin','f4','f5','f6'].forEach(k=>{ if(this._ednFotosNuevas[k]) fotosPayload[k]=this._ednFotosNuevas[k]; });
-        try{
-          const r2=await fetch(URL_BACKEND,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},
-            body:JSON.stringify({accion:'registrarAsistencia',fecha,registros:newRegs,replaceAll:true,
-              tipoReunion:document.getElementById('_ednTipo').value,
-              tema:document.getElementById('_ednTema').value,
-              lugarReunion:document.getElementById('_ednLugar').value,
-              encargados:(this._ednEncargados || []).slice(0, 8),
-              comandanteGuardia:document.getElementById('_ednG').value,
-              fotos: fotosPayload,
-              adminEmail:this.usuario.email,adminPassword:this._adminPwdSession})});
-          const d2=await r2.json();
-          if(!d2.ok)throw new Error(d2.error);
-          app._cerrarModalJS(modal);
-          this.toast('✅ Domingo actualizado','exito');
-          setTimeout(()=>this.cargarPantallaAsistencia(),800);
-        }catch(e){this.toast('Error: '+e.message,'error');}
-        });
-      };
-    }catch(e){this.toast('Error: '+e.message,'error');}
-  },
-
-  /* ═══════ v6.00: AGREGAR PERSONAS A UN DOMINGO YA GUARDADO ═══════
-     Antes, el modal de  solo mostraba a los que ya estaban guardados, así que
-     para sumar a alguien había que ELIMINAR el domingo y recrearlo entero (34
-     estados reescritos a mano, con el riesgo de perderlo todo si algo fallaba a
-     mitad). El backend nunca fue el problema: registrarAsistencia con
-     replaceAll:true reescribe el domingo con TODOS los registros que reciba,
-     incluidos los que no estaban. Lo único que faltaba era poder añadirlos acá. */
+  // v6.89: corregir abre la misma pantalla del registro. Había dos editores: con dos toques se abría doble y se guardaba el de abajo.
+  editarDomingo(fecha) { return this.abrirAsistencia(fecha); },
 
   // Cédula normalizada a solo dígitos — equivalente en el front de _cedKey del
   // backend. "1.121.720.941" y "1121720941" son la misma persona.
   _cedDigitos(x) { return String(x == null ? '' : x).replace(/\D/g, ''); },
 
-  // Vuelca a this._ednRegs lo que el usuario tiene en pantalla. Hay que llamarlo
-  // ANTES de re-renderizar o de guardar; si no, se pierde lo tocado a mano.
-  _ednSync() {
-    (this._ednRegs || []).forEach((r, i) => {
-      const sel = document.getElementById('_edn_' + i);
-      const obs = document.getElementById('_edno_' + i);
-      if (sel) r.estado = sel.value;
-      if (obs) r.observacion = obs.value;
-    });
-  },
 
-  _ednRenderFilas() {
-    const cont = document.getElementById('_ednFilas');
-    if (!cont) return;
-    const sts = { 'PRESENTE':'Presente', 'AUSENTE_EXCUSA':'C/excusa', 'AUSENTE_SIN_EXCUSA':'Sin excusa' };
-    cont.innerHTML = (this._ednRegs || []).map((r, i) => {
-      const ced = this._cedDigitos(r.cedula);
-      const esNuevo = !!(this._ednNuevos && this._ednNuevos[ced]);
-      // Solo se puede quitar lo agregado en ESTA edición. Sacar a alguien que ya
-      // estaba guardado afecta su historial y sus sanciones: es otra decisión,
-      // no se resuelve de contrabando en un botón ×.
-      const btnQuitar = esNuevo
-        ? '<button data-ced="' + app._esc(ced) + '" onclick="app._ednQuitarPersona(this.dataset.ced)" title="Quitar" style="background:#991b1b;color:#fff;border:none;border-radius:50%;width:22px;height:22px;cursor:pointer;font-size:14px;line-height:1;padding:0;margin-left:6px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>'
-        : '';
-      return '<div id="_ednfila_' + i + '" style="padding:7px 0;border-bottom:1px solid #f0f0f0;' + (esNuevo ? 'background:#f0fdf4;border-left:3px solid #16a34a;padding-left:6px;' : '') + '">'
-        + '<div style="display:flex;align-items:center;justify-content:space-between;">'
-        + '<div style="flex:1;font-size:13px;font-weight:600;">' + app._esc(r.nombre || '(sin nombre)')
-        + (esNuevo ? '<span style="font-size:10px;color:#16a34a;font-weight:700;margin-left:5px;">NUEVO</span>' : '')
-        + '<div style="font-size:11px;color:#999;">CC: ' + app._esc(r.cedula || '-') + '</div></div>'
-        + '<select id="_edn_' + i + '" style="padding:5px;border:1px solid #ddd;border-radius:6px;font-size:12px;">'
-        + Object.keys(sts).map(v => '<option value="' + v + '"' + (r.estado === v ? ' selected' : '') + '>' + sts[v] + '</option>').join('')
-        + '</select>' + btnQuitar + '</div>'
-        + '<input type="text" id="_edno_' + i + '" value="' + app._esc(r.observacion || '') + '" placeholder="Observación (opcional)" style="width:100%;margin-top:5px;padding:6px 8px;border:1px solid #eee;border-radius:6px;font-size:12px;box-sizing:border-box;">'
-        + '</div>';
-    }).join('');
-  },
 
-  _ednBuscarPersona(q) {
-    const sug = document.getElementById('_ednBuscarSug');
-    if (!sug) return;
-    if (!q || q.trim().length < 1) { sug.style.display = 'none'; return; }
-    clearTimeout(this._t_ednBuscar);
-    this._t_ednBuscar = setTimeout(async () => {
-      try {
-        const resp = await fetch(URL_BACKEND, { method:'POST',
-          headers:{'Content-Type':'text/plain;charset=utf-8'},
-          body: JSON.stringify({ accion:'buscarPersonalCBVI', q: q.trim() }) });
-        const data = await resp.json();
-        if (!data.ok || !data.resultados.length) {
-          sug.innerHTML = '<div class="empty-state empty-compact" style="padding:10px 12px;font-size:12px;color:#999;"><svg class="empty-art" viewBox="0 0 128 96" aria-hidden="true" focusable="false"><use href="#empty-search" xlink:href="#empty-search" xmlns:xlink="http://www.w3.org/1999/xlink"></use></svg>Sin coincidencias en el personal.</div>';
-          sug.style.display = 'block'; return;
-        }
-        // I10: los datos van en data-*, nunca dentro del string del onclick.
-        sug.innerHTML = data.resultados.map(per =>
-          '<div data-n="' + app._esc(per.nombre||'') + '" data-c="' + app._esc(per.cedula||'') + '" data-r="' + app._esc(per.rango||'') + '" '
-          + 'onclick="app._ednAgregarPersona(this.dataset.n, this.dataset.c, this.dataset.r)" '
-          + 'style="padding:10px 12px;cursor:pointer;border-bottom:1px solid #f0f0f0;font-size:14px;">' + app._esc(per.nombre||'')
-          + '<span style="color:#999;font-size:11px;margin-left:6px;">CC:' + app._esc(per.cedula||'-') + '</span></div>'
-        ).join('');
-        sug.style.display = 'block';
-      } catch(e) { sug.style.display = 'none'; }
-    }, 350);
-  },
 
-  _ednAgregarPersona(nombre, cedula, rango) {
-    const sug = document.getElementById('_ednBuscarSug');
-    const inp = document.getElementById('_ednBuscar');
-    if (sug) sug.style.display = 'none';
-    if (inp) inp.value = '';
-    const ced = this._cedDigitos(cedula);
-    const nom = this._normNombre(nombre || '');
-    // Anti-duplicado por cédula (dígitos) O nombre normalizado — CLAUDE.md §4.3.
-    const yaIdx = (this._ednRegs || []).findIndex(r =>
-      (ced && this._cedDigitos(r.cedula) === ced) || (!ced && this._normNombre(r.nombre || '') === nom));
-    if (yaIdx >= 0) {
-      // Ya está en la lista: en vez de decir "ya está" sobre algo que no se ve,
-      // llevarlo a la fila y resaltarla (mismo criterio que _flashAsistItem).
-      this.toast('Ya está en este domingo', 'info');
-      const caja = document.getElementById('_ednfila_' + yaIdx);
-      if (caja) {
-        caja.scrollIntoView({ behavior:'smooth', block:'center' });
-        const antes = caja.style.background;
-        caja.style.background = '#fef9c3';
-        setTimeout(() => { caja.style.background = antes; }, 1600);
-      }
-      return;
-    }
-    this._ednSync();   // no perder lo que ya tocó a mano antes de re-render
-    this._ednRegs.push({ nombre: nombre || '', cedula: cedula || '', rango: rango || 'BOMBERO',
-      estado: 'PRESENTE', observacion: '' });
-    if (ced) this._ednNuevos[ced] = true;
-    this._ednRenderFilas();
-    this.toast('➕ ' + (nombre || 'Persona') + ' agregado. Falta Guardar.', 'exito');
-  },
 
-  _ednQuitarPersona(ced) {
-    this._ednSync();
-    const i = (this._ednRegs || []).findIndex(r => this._cedDigitos(r.cedula) === String(ced));
-    if (i < 0) return;
-    const nom = this._ednRegs[i].nombre || 'Persona';
-    this._ednRegs.splice(i, 1);
-    if (this._ednNuevos) delete this._ednNuevos[String(ced)];
-    this._ednRenderFilas();
-    this.toast('Quitado: ' + nom, 'info');
-  },
 
-  async _ednCargarFoto(tipo, input) {
-    const file = input.files && input.files[0];
-    if (!file) return;
-    const prev = document.getElementById('_ednFotoPrev'+tipo);
-    if (prev) prev.innerHTML = '<span style="font-size:11px;color:#999;">...</span>';
-    try {
-      const dataUrl = await this.comprimirImagen(file, 1280, 0.7);
-      this._ednFotosNuevas[tipo] = dataUrl;
-      if (prev) prev.innerHTML = '<img src="'+dataUrl+'" style="width:100%;height:100%;object-fit:cover;">';
-    } catch(e) {
-      if (prev) prev.innerHTML = '<span style="font-size:11px;color:#c00;">Error</span>';
-    }
-  },
   // ── Asistencia solo admin ─────────────────────────────────────────────────
-  abrirAsistencia() {
+  async abrirAsistencia(fecha) {
     if (!this.esAdmin()) {
       this.toast('Solo los administradores pueden registrar asistencia','error');
       return;
     }
-    this._asistEncargados = [];
-    this._asistFotos = { inicio:null, medio:null, fin:null, f4:null, f5:null, f6:null };
-    this.irA('pantallaAsistencia');
-    this._renderEncargadosDomingo('registro');
+    if (this.pantallaActual !== 'pantallaAsistencia') this.irA('pantallaAsistencia'); else window.scrollTo(0, 0);
+    const campo = document.getElementById('asistFecha'), pend = await this._asistBorradoresLeer();
+    campo.max = this._edanHoy().fecha;
+    // Por defecto: lo que tenía a medias, o el domingo más reciente (el calendario vacío era la causa de las fechas equivocadas).
+    const nueva = fecha || (this._asistPorGuardar() && this._asistCargada) || Object.keys(pend).sort((a, b) => pend[b].ts - pend[a].ts)[0] || this._domingoReciente();
+    if (nueva === this._asistCargada && this._asistPorGuardar()) { campo.value = nueva; return; }
+    campo.value = nueva;
+    this._renderEncargadosDomingo();
+    await this.cargarListaAsistencia(true);
   },
 
-  _asistEncargados: [],
-  _asistFotos: { inicio:null, medio:null, fin:null, f4:null, f5:null, f6:null },
+  _domingoReciente() {
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    d.setDate(d.getDate() - d.getDay());
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  },
 
-  _fotoAsistencia(tipo, input) {
-    const file = input.files && input.files[0];
+  _asistRegistros: {},
+  _asistEncargados: [],
+  _asistFotos: {},
+  _asistFotosYa: {},
+
+  _asistPintarFotos() {
+    const caja = document.getElementById('asistFotos');
+    if (!caja) return;
+    caja.innerHTML = Object.entries({ inicio: 'Inicio', medio: 'Intermedio', fin: 'Final', f4: 'Foto 4', f5: 'Foto 5', f6: 'Foto 6' }).map(([k, t]) => {
+      const nueva = this._asistFotos[k], src = nueva || this._asistFotosYa[k];
+      return '<label class="asi-foto' + (nueva ? ' nueva' : '') + '">' + (src ? '<img alt="" src="' + app._esc(src) + '">' : '<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg>')
+        + '<span>' + t + (nueva ? ': por subir' : src ? ': guardada' : '') + '</span><input type="file" accept="image/*" data-k="' + k + '" onchange="app._fotoAsistencia(this.dataset.k,this)"></label>';
+    }).join('');
+  },
+
+  async _fotoAsistencia(tipo, input) {
+    const file = input.files && input.files[0], fecha = this._asistCargada;
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        // Redimensionar a max 1200px para no exceder límites
-        const canvas = document.createElement('canvas');
-        const maxW = 1200;
-        const scale = Math.min(1, maxW / img.width);
-        canvas.width = img.width * scale;
-        canvas.height = img.height * scale;
-        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        this._asistFotos[tipo] = canvas.toDataURL('image/jpeg', 0.75);
-        const etiquetas = { inicio:'Inicio', medio:'Medio', fin:'Fin', f4:'F4', f5:'F5', f6:'F6' };
-        const okId = 'asistFoto' + (etiquetas[tipo] || '') + 'Ok';
-        const ok = document.getElementById(okId);
-        if (ok) ok.style.display = 'block';
-        this.toast('Foto ' + (etiquetas[tipo] || tipo) + ' cargada','exito');
-      };
-      img.src = e.target.result;
-    };
-    reader.readAsDataURL(file);
+    if (!fecha) { input.value = ''; this.toast('Espere a que cargue la lista de ese domingo', 'error'); return; }
+    let foto;
+    try { foto = await this.comprimirImagen(file, 1280, 0.7); } catch (e) { input.value = ''; this.toast('No se pudo leer esa foto. Intente con otra.', 'error'); return; }
+    if (fecha !== this._asistCargada) return;   // cambió de domingo mientras se leía
+    this._asistFotos[tipo] = foto;
+    this._asistGuardarBorrador();
+    this._asistPintarFotos();
   },
 
 
@@ -12299,14 +12776,14 @@ ${anexo}`;
   _edanVacio() {
     const u = this.usuario || {}; const h = this._edanHoy(); const ahora = new Date().toISOString();
     return {
-      id: this._edanNuevoId(), rev: 0, estado: 'borrador',
+      id: this._edanNuevoId(), rev: 0, base: 0, sellos: [], estado: 'borrador',
       fecha: h.fecha, hora: h.hora, tipoEvento: '', eventoOtro: '',
       departamento: 'Guainía', municipio: 'Inírida', sector: '', direccion: '', referencia: '', gps: '', consecutivoIncidente: '',
       descripcion: '', magnitud: '', heridos: 0, muertos: 0, desaparecidos: 0, familiasAfectadas: 0, personasAfectadas: 0,
       vivUrbAveriadas: 0, vivUrbDestruidas: 0, vivRurAveriadas: 0, vivRurDestruidas: 0,
       observaciones: '', elaboradoPor: u.nombreCompleto || u.nombre || '', cargo: u.grado || '',
       entidad: 'Cuerpo de Bomberos Voluntarios de Inírida',
-      secciones: { zonas: [], secundarios: [], salud: [], vias: [], edificaciones: {}, telecom: {}, servicios: {}, transporte: {}, agro: {}, comercio: {} },
+      secciones: { fechaEvento: '', zonas: [], secundarios: [], salud: [], vias: [], edificaciones: {}, telecom: {}, servicios: {}, transporte: {}, agro: {}, comercio: {} },
       necesidades: [], personas: [], hogares: [], fotos: [],
       emailRegistrador: u.email || '', creadoLocal: ahora, actualizadoLocal: ahora
     };
@@ -12358,24 +12835,30 @@ ${anexo}`;
   },
   // Tope 1.000.000 para conteos (personas, viviendas); los campos en pesos pasan max = 1e12.
   _edanNumero(v, max) { const n = Math.floor(Number(String(v == null ? '' : v).replace(/[^0-9]/g, ''))); return (isFinite(n) && n > 0) ? Math.min(n, max || 1000000) : 0; },
+  // Con decimales (hectáreas): "2,5" y "2.5" son dos y medio; "1.500" son mil quinientas.
+  _edanDecimal(v) {
+    let s = String(v == null ? '' : v).replace(/[^0-9.,]/g, '');
+    if (/^[1-9]\d{0,2}(\.\d{3})+(,\d+)?$/.test(s)) s = s.replace(/\./g, '');
+    const n = Math.round(Number(s.replace(',', '.')) * 100) / 100;
+    return isFinite(n) && n > 0 ? Math.min(n, 1000000) : 0;
+  },
+  /* En un teléfono compartido cada cuenta ve solo lo suyo: el censo trae documentos y datos de salud de familias. El administrador ve todo. */
+  _edanMio(e) { const de = String((e && e.emailRegistrador) || '').toLowerCase(); return !de || this.esAdmin() || de === String((this.usuario || {}).email || '').toLowerCase(); },
 
   // ── Lista ──
-  async cargarListaEDAN() {
-    const cont = document.getElementById('edanLista');
-    if (!cont) return;
-    let locales = [];
-    try { locales = await DB.listarEDAN(); } catch (e) { console.warn('EDAN local:', e); }
-    this._edanPintarLista(locales, []);
-    if (!navigator.onLine || !this.usuario) return;
-    try {
-      const r = await fetch(URL_BACKEND, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'listarEDAN' }) });
-      const d = await r.json();
-      if (d && d.ok === true && Array.isArray(d.edan)) {
-        this._edanServidor = d.edan;
-        if (this.pantallaActual === 'pantallaEDAN') this._edanPintarLista(locales, d.edan);
-      }
-    } catch (e) { console.warn('listarEDAN:', e); }
+  // sinReintento = la llama el propio envío de pendientes (si no, se llamarían una a la otra sin parar).
+  async cargarListaEDAN(sinReintento) {
+    if (!document.getElementById('edanLista')) return;
+    const locales = async () => { try { return await DB.listarEDAN(); } catch (e) { console.warn('EDAN local:', e); return []; } };
+    const hay = navigator.onLine && !!this.usuario, antes = await locales();
+    this._edanPintarLista(antes, this._edanServidor || [], hay ? 'buscando' : 'sinred');
+    if (!hay) return;
+    let d = null;
+    try { d = await this._pedir({ accion: 'listarEDAN' }, 45000); } catch (e) { console.warn('listarEDAN:', e); }
+    const ok = !!d && d.ok === true && Array.isArray(d.edan);
+    if (ok) this._edanServidor = d.edan;
+    if (this.pantallaActual === 'pantallaEDAN') this._edanPintarLista(await locales(), this._edanServidor || [], ok ? 'ok' : 'error');
+    if (sinReintento !== true && antes.some(e => e.estado === 'pendiente')) this.sincronizarEDANPendientes(true).catch(() => {});
   },
 
   _edanTitulo(e) {
@@ -12384,85 +12867,132 @@ ${anexo}`;
     return e.tipoEvento || 'Sin tipo de evento';
   },
 
-  _edanPintarLista(locales, servidor) {
+  // estado: 'buscando' | 'ok' | 'error' | 'sinred'. Decir "no hay" cuando no se pudo preguntar hacía empezar otro EDAN del mismo evento.
+  _edanPintarLista(locales, servidor, estado) {
     const cont = document.getElementById('edanLista');
     if (!cont) return;
-    const esc = v => this._esc(v);
-    const vistos = new Set();
-    const filas = [];
-    (locales || []).forEach(e => { vistos.add(e.id); filas.push({ e, origen: 'local' }); });
-    (servidor || []).forEach(e => { if (e && e.id && !vistos.has(e.id)) { vistos.add(e.id); filas.push({ e, origen: 'servidor' }); } });
+    const esc = v => this._esc(v), admin = this.esAdmin(), alla = {};
+    (servidor || []).forEach(e => { if (e && e.id) alla[e.id] = e; });
+    const mios = (locales || []).filter(e => this._edanMio(e)), ajenos = (locales || []).length - mios.length - (locales || []).filter(e => !this._edanMio(e) && e.estado === 'enviado').length;
+    const filas = mios.map(l => {
+      const s = alla[l.id]; delete alla[l.id];
+      return { l, s, e: l.estado === 'enviado' && s && Number(s.rev) > Number(l.rev) ? s : l };   // de lo ya enviado se muestra lo más nuevo
+    }).concat(Object.keys(alla).map(id => ({ l: null, s: alla[id], e: alla[id] })));
+    const nota = estado === 'buscando' ? '<p class="edan-ayuda" role="status">Buscando en el servidor…</p>'
+      : estado === 'error' ? '<div class="edan-aviso-lista"><p>No se pudo consultar el servidor. Puede haber evaluaciones que aquí no se ven.</p><button type="button" class="edan-btn-sec" onclick="app.cargarListaEDAN()">Volver a consultar</button></div>'
+        : estado === 'sinred' ? '<div class="edan-aviso-lista"><p>Sin internet: solo se ven las que están en este teléfono.</p></div>' : '';
+    const deOtros = ajenos ? '<p class="edan-ayuda">En este teléfono hay ' + ajenos + (ajenos === 1 ? ' EDAN' : ' EDAN') + ' sin enviar de otra cuenta. Se envía cuando esa persona o un administrador entre aquí.</p>' : '';
     if (!filas.length) {
-      cont.innerHTML = '<div class="edan-vacio">Aún no hay evaluaciones. Inicie una con "Nuevo EDAN".</div>';
+      cont.innerHTML = nota + (nota ? '' : '<div class="edan-vacio">Aún no hay evaluaciones. Inicie una con "Nuevo EDAN".</div>') + deOtros;
       return;
     }
     const ETQ = { borrador: ['Borrador', 'edan-est-borrador'], pendiente: ['Pendiente de envío', 'edan-est-pendiente'], enviado: ['Enviado', 'edan-est-enviado'], servidor: ['En el servidor', 'edan-est-enviado'] };
-    const admin = this.esAdmin();
-    cont.innerHTML = filas.map(({ e, origen }) => {
-      const est = ETQ[origen === 'servidor' ? 'servidor' : (e.estado || 'borrador')] || ETQ.borrador;
-      const lugar = [e.municipio, e.sector].filter(Boolean).join(' · ') || 'Sin ubicación';
-      const id = encodeURIComponent(e.id);
-      const descartable = origen === 'local' && e.estado === 'borrador' && !(Number(e.rev) > 0);
+    cont.innerHTML = nota + filas.map(({ l, s, e }) => {
+      const est = ETQ[l ? l.estado || 'borrador' : 'servidor'] || ETQ.borrador, enviado = !l || l.estado === 'enviado', rev = l ? Number(l.rev) || 0 : 1, id = encodeURIComponent(e.id);
+      const lugar = [e.municipio, e.sector].filter(Boolean).join(' · ') || 'Sin ubicación', nuncaEnviado = !!l && l.estado === 'borrador' && !rev;
       const nCenso = (Array.isArray(e.personas) && e.personas.length) || Number(e.numPersonas) || 0;  // v6.68
+      const fotos = l && l.estado === 'enviado' ? (l.fotos || []).filter(f => f && f.data).length : 0;
+      const seFue = !!l && (!!l.eliminado || (l.estado === 'enviado' && estado === 'ok' && !s)), decidir = !!l && !!l.conflicto && !seFue;
+      const aviso = seFue ? 'Ya no aparece en el servidor. Puede que el administrador lo haya eliminado.'
+        : decidir ? 'Otro teléfono guardó cambios en este EDAN. Falta decidir qué se deja.'
+          : l && l.estado === 'pendiente' && l.rechazo ? 'El servidor no lo aceptó: ' + l.rechazo
+            : l && l.estado === 'borrador' && rev ? (s && l.base != null && Number(s.rev) > Number(l.base) && !(l.sellos || []).length ? 'Otro teléfono ya guardó cambios. ' : '') + 'Tiene cambios sin enviar: ábralo y toque "Guardar EDAN".'
+              : fotos ? fotos + (fotos === 1 ? ' foto sin subir.' : ' fotos sin subir.') : '';
+      const boton = (texto, fn, clase) => '<button type="button" class="' + (clase || 'edan-btn-sec') + '" data-id="' + id + '" onclick="app.' + fn + '">' + texto + '</button>', ID = 'decodeURIComponent(this.dataset.id)';
       return '<div class="edan-fila">'
         + '<div class="edan-fila-cab"><strong>' + esc(this._edanTitulo(e)) + '</strong><span class="edan-est ' + est[1] + '">' + esc(est[0]) + '</span></div>'
         + '<div class="edan-fila-sub">' + esc(lugar) + '</div>'
         + '<div class="edan-fila-sub">' + esc(e.fecha || '') + (e.hora ? ' · ' + esc(e.hora) : '') + (admin && e.elaboradoPor ? ' · ' + esc(e.elaboradoPor) : '') + (nCenso ? ' · RUFE: ' + nCenso + ' persona(s)' : '') + '</div>'
-        + (origen === 'local' && e.estado === 'borrador' && Number(e.rev) > 0 ? '<div class="edan-fila-aviso">Tiene cambios sin enviar: ábralo y toque "Guardar EDAN".</div>' : '')
+        + (aviso ? '<div class="edan-fila-aviso">' + esc(aviso) + '</div>' : '')
         + '<div class="edan-fila-acc">'
-        + '<button type="button" class="edan-btn-pri" data-id="' + id + '" onclick="app.abrirEDAN(decodeURIComponent(this.dataset.id))">Abrir</button>'
-        + '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._imprimirEDAN(decodeURIComponent(this.dataset.id))">Imprimir</button>'
-        + (nCenso ? '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._imprimirCensoEDAN(decodeURIComponent(this.dataset.id), true)">RUFE</button>' : '')
-        + (descartable ? '<button type="button" class="edan-btn-sec" data-id="' + id + '" onclick="app._edanDescartarBorrador(decodeURIComponent(this.dataset.id))">Descartar</button>' : '')
-        + (admin && !descartable ? '<button type="button" class="edan-btn-peligro" data-id="' + id + '" onclick="app.eliminarEDAN(decodeURIComponent(this.dataset.id), this)">Eliminar</button>' : '')
+        + (decidir ? boton('Decidir', '_edanResolver(' + ID + ',this)', 'edan-btn-pri') : l && !seFue && (l.estado === 'pendiente' || fotos) ? boton('Enviar ahora', '_edanEnviarAhora(' + ID + ',this)', 'edan-btn-pri') : '')
+        + boton('Abrir', 'abrirEDAN(' + ID + ',this)', decidir || fotos || (l && l.estado === 'pendiente') ? '' : 'edan-btn-pri')
+        + boton('Imprimir', '_imprimirEDAN(' + ID + ')') + (nCenso ? boton('RUFE', '_imprimirCensoEDAN(' + ID + ', true)') : '')
+        + (nuncaEnviado ? boton('Descartar', '_edanDescartarBorrador(' + ID + ',this)') : seFue ? boton('Quitar de aquí', '_edanQuitar(' + ID + ')')
+          : l && l.estado === 'borrador' ? boton('Descartar mis cambios', '_edanDescartarBorrador(' + ID + ',this)') : '')
+        + (admin && !nuncaEnviado && !seFue ? boton('Eliminar', 'eliminarEDAN(' + ID + ', this)', 'edan-btn-peligro') : '')
         + '</div></div>';
-    }).join('');
+    }).join('') + deOtros;
   },
 
   // ── Abrir / nuevo ──
-  nuevoEDAN() {
-    this._edan = this._edanVacio();
-    this._edanPaso = 1;
-    this._edanSucio = false;
-    this._edanPersonaAbierta = -1;
-    this._edanHogarAbierto = 0;
-    this.irA('pantallaEDANForm');
+  nuevoEDAN() { this._edanMostrar(this._edanVacio(), 1); },
+
+  // Pone un EDAN en pantalla, siempre con las mismas cosas cerradas.
+  _edanMostrar(e, paso) {
+    clearTimeout(this._edanTimer);
+    this._edan = e; this._edanPaso = paso || 1; this._edanSucio = false; this._edanPasosAbiertos = false;
+    this._edanPersonaAbierta = -1; this._edanHogarAbierto = 0; this._edanFamAbierta = 0; this._edanBuscado = '';
+    if (this.pantallaActual === 'pantallaEDANForm') { this._edanRender(); window.scrollTo(0, 0); } else this.irA('pantallaEDANForm');
   },
 
-  async abrirEDAN(id) {
-    let e = null;
+  // Un segundo toque bajaba otra copia y reemplazaba lo que ya se estaba escribiendo.
+  async abrirEDAN(id, btn) {
+    if (this._edanAbriendo) return;
+    this._edanAbriendo = true;
+    try { await this._conBloqueo(btn, 'Abriendo…', () => this._edanAbrir(id)); } finally { this._edanAbriendo = false; }
+  },
+
+  async _edanAbrir(id) {
+    let e = null, d = null, error = '';
     try { e = await DB.obtenerEDAN(id); } catch (x) {}
-    if (!e) {
-      if (!navigator.onLine) { this.toast('Sin señal: este EDAN está en el servidor. Ábralo cuando tenga conexión.', 'error'); return; }
-      try {
-        this.toast('Descargando EDAN…', 'info');
-        const r = await fetch(URL_BACKEND, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ accion: 'obtenerEDAN', id }) });
-        const d = await r.json();
-        if (!d || d.ok !== true || !d.edan) throw new Error((d && d.error) || 'No se pudo abrir');
-        e = this._edanNormalizar(d.edan);
-        e.estado = 'enviado';
-        // v6.68 (D4): en el teléfono queda SIN censo; el censo vive solo en memoria mientras está abierto.
-        await DB.guardarEDAN(this._edanQuitarCensoLocal(JSON.parse(JSON.stringify(e))));
-      } catch (err) { this.toast('Error: ' + err.message, 'error'); return; }
+    if (e && !this._edanMio(e)) { this.toast('Ese EDAN es de otra cuenta.', 'error'); return; }
+    if (!e && !navigator.onLine) { this.toast('Sin señal: este EDAN está en el servidor. Ábralo cuando tenga conexión.', 'error'); return; }
+    // De lo ya enviado manda el servidor: la copia del teléfono puede ser vieja y no trae el censo.
+    if ((!e || e.estado === 'enviado' || e.censoFuera) && navigator.onLine) {
+      try { d = await this._pedir({ accion: 'obtenerEDAN', id }, 60000); error = d && d.ok === true && d.edan ? '' : (d && d.error) || 'No se pudo abrir'; }
+      catch (x) { error = 'No hubo respuesta del servidor'; }
     }
-    if (e.censoFuera && navigator.onLine) {
-      try { Object.assign(e, await this._edanTraerCenso(e.id)); e.censoFuera = false; }
-      catch (err) { this.toast('No se pudo bajar el censo: ' + err.message + '. Puede editar lo demás.', 'error'); }
-    }
-    this._edanPersonaAbierta = -1;
-    this._edanHogarAbierto = 0;
-    this._edan = this._edanNormalizar(e);
-    this._edanPaso = 1;
-    this._edanSucio = false;
-    this.irA('pantallaEDANForm');
+    const alla = error ? null : d && d.edan;
+    if (e && d && (d.eliminado || d.error === 'No encontrado')) { await this._edanSeFue(e); return; }
+    if (!e && !alla) { this.toast('No se pudo abrir: ' + error, 'error'); return; }
+    if (alla && (!e || e.estado === 'enviado')) e = await this._edanAdoptar(alla, e);
+    else if (alla) { Object.assign(e, this._edanCensoDe(alla)); e.censoFuera = false; }
+    else if (error && e.censoFuera) this.toast('No se pudo bajar el censo: ' + error + '. Puede editar lo demás.', 'error');
+    if (e.estado === 'enviado' && e.base == null) e.base = Number(e.rev) || 0;
+    this._edanMostrar(this._edanNormalizar(e), e.estado === 'borrador' ? e.pasoLocal : 1);
   },
 
-  async _edanDescartarBorrador(id) {
-    const ok = await this.confirmar('Descartar borrador', 'Este EDAN nunca se envió. Se borrará solo de este teléfono.');
-    if (!ok) return;
-    try { await DB.eliminarEDANLocal(id); this.toast('Borrador descartado', 'exito'); } catch (e) { this.toast('Error: ' + e.message, 'error'); }
-    this.cargarListaEDAN();
+  /* Lo del servidor pasa a ser la copia de este teléfono, sin el censo (D4). Devuelve el EDAN completo para usarlo en memoria.
+     Las fotos que aún no han subido se conservan. */
+  async _edanAdoptar(alla, local) {
+    const e = this._edanNormalizar(alla);
+    e.estado = 'enviado'; e.base = Number(e.rev) || 0; e.sellos = []; e.censoFuera = false;
+    e.conflicto = false; e.rechazo = ''; e.eliminado = false;
+    e.fotos = e.fotos.concat(((local && local.fotos) || []).filter(f => f && f.data)).slice(0, 12);
+    try { await DB.guardarEDAN(this._edanQuitarCensoLocal(JSON.parse(JSON.stringify(e)))); } catch (x) { console.warn('EDAN local:', x); }
+    return e;
+  },
+
+  async _edanSeFue(e) {
+    const quitar = await this._confirmarAsync('<b>Este EDAN ya no está en el servidor</b><br><br>' + this._esc([this._edanTitulo(e), e.fecha, e.sector].filter(Boolean).join(' · '))
+      + '<br><br>Puede que el administrador lo haya eliminado. Desde este teléfono ya no se puede enviar.', 'Quitarlo de aquí', 'Ahora no');
+    try {
+      if (quitar) { await DB.eliminarEDANLocal(e.id); this.toast('Se quitó de este teléfono', 'info'); }
+      else { e.eliminado = true; await DB.guardarEDAN(e); }
+    } catch (x) { this.toast('Error: ' + x.message, 'error'); }
+    this.cargarListaEDAN(true);
+  },
+  async _edanQuitar(id) { const e = await DB.obtenerEDAN(id).catch(() => null); if (e) await this._edanSeFue(e); },
+
+  async _edanDescartarBorrador(id, btn) {
+    const e = await DB.obtenerEDAN(id).catch(() => null);
+    if (!e) return;
+    if (!(Number(e.rev) > 0)) {
+      if (!(await this.confirmar('Descartar borrador', 'Este EDAN nunca se envió. Se borrará solo de este teléfono.'))) return;
+      try { await DB.eliminarEDANLocal(id); this.toast('Borrador descartado', 'exito'); } catch (x) { this.toast('Error: ' + x.message, 'error'); }
+      this.cargarListaEDAN(true);
+      return;
+    }
+    if (!navigator.onLine) { this.toast('Necesita señal: antes de borrar lo suyo hay que comprobar que el EDAN está en el servidor.', 'error'); return; }
+    if (!(await this.confirmar('Descartar mis cambios', 'Se borra lo que cambió en este teléfono. El EDAN queda como está en el servidor.'))) return;
+    await this._conBloqueo(btn, 'Descartando…', async () => {
+      const d = await this._pedir({ accion: 'obtenerEDAN', id }, 60000).catch(() => null);
+      if (d && d.ok === true && d.edan) { await this._edanAdoptar(d.edan); this.toast('Cambios descartados', 'exito'); }
+      else if (d && d.eliminado) await this._edanSeFue(e);
+      else this.toast('No se descartó nada: ' + ((d && d.error) || 'no hubo respuesta del servidor') + '. Lo suyo sigue en este teléfono.', 'error');
+    });
+    this.cargarListaEDAN(true);
   },
 
   // ── Guardado local ──
@@ -12474,23 +13004,32 @@ ${anexo}`;
     this._edanTimer = setTimeout(() => { this._edanGuardarBorrador(); }, 700);
   },
 
+  // Devuelve false si el teléfono no pudo guardar (casi siempre, sin espacio).
   async _edanGuardarBorrador() {
     clearTimeout(this._edanTimer);
-    if (!this._edan || !this._edanSucio) return;
+    if (!this._edan || !this._edanSucio) return true;
     this._edanSucio = false;
     this._edan.actualizadoLocal = new Date().toISOString();
-    try { await DB.guardarEDAN(JSON.parse(JSON.stringify(this._edan))); }
-    catch (e) { this._edanSucio = true; console.warn('EDAN borrador:', e); }
+    this._edan.pasoLocal = this._edanPaso;
+    try { await DB.guardarEDAN(JSON.parse(JSON.stringify(this._edan))); this._edanSinEspacio = false; return true; }
+    catch (e) {
+      this._edanSucio = true; console.warn('EDAN borrador:', e);
+      if (!this._edanSinEspacio) this.toast('Este teléfono no pudo guardar el EDAN. Puede que no tenga espacio: no salga sin enviarlo.', 'error');
+      this._edanSinEspacio = true;
+      return false;
+    }
   },
 
   // Al salir del formulario no se pierde nada: lo escrito queda como borrador.
+  // Devuelve false si hay que quedarse en el formulario.
   async _edanSalir() {
-    if (!this._edan) return;
+    if (!this._edan) return true;
     const habiaCambios = this._edanSucio;
-    await this._edanGuardarBorrador();
+    if (!(await this._edanGuardarBorrador())) return !(await this._confirmarAsync('<b>Este teléfono no pudo guardar el EDAN</b><br><br>Si sale, se pierde lo último que escribió. Libere espacio o envíelo ahora.', 'Seguir aquí', 'Salir y perderlo'));
     if (habiaCambios || this._edan.estado === 'borrador' && Number(this._edan.rev) > 0) {
       this.toast('El EDAN quedó como borrador en este teléfono. Toque "Guardar EDAN" para enviarlo.', 'info');
     }
+    return true;
   },
 
   _edanVolverALista() {
@@ -12533,6 +13072,9 @@ ${anexo}`;
       }
       e.rev = (Number(e.rev) || 0) + 1;
       e.estado = 'pendiente';
+      e.conflicto = false; e.rechazo = '';
+      e.sello = this._edanNuevoId();
+      e.sellos = (Array.isArray(e.sellos) ? e.sellos : []).concat(e.sello).slice(-20);
       e.actualizadoLocal = new Date().toISOString();
       clearTimeout(this._edanTimer);
       this._edanSucio = false;
@@ -12566,7 +13108,7 @@ ${anexo}`;
   /* Sin las personas que nunca se llenaron. Si una familia ya tiene datos de su vivienda pero ningún nombre, se conserva
      un renglón: borrarlo borraría también la vivienda. Revisión avisa que falta el nombre. */
   _edanPersonasUtiles(e) {
-    const con = p => !!p && ['nombres', 'apellidos', 'numDoc'].some(k => String(p[k] || '').trim()), fam = p => this._edanNumero(p && p.familia) || 1;
+    const con = p => !!p && ['nombres', 'apellidos', 'numDoc', 'edad', 'fechaNac', 'genero', 'telefono', 'tipoDoc', 'etnia', 'estadoSalud'].some(k => { const v = p[k]; return v !== '' && v != null && String(v).trim() !== ''; }), fam = p => this._edanNumero(p && p.familia) || 1;
     const listas = new Set((e.personas || []).filter(con).map(fam)), conVivienda = f => (e.hogares || []).some(x => x.familia === f && this._edanHogarConDatos(x));
     return (e.personas || []).filter(p => { if (con(p)) return true; if (!p || listas.has(fam(p)) || !conVivienda(fam(p))) return false; listas.add(fam(p)); return true; });
   },
@@ -12594,7 +13136,7 @@ ${anexo}`;
   _edanRevisar(e, hoy) {
     const n = v => this._edanNumero(v), hay = v => !!String(v || '').trim(), s = e.secciones || {}, lista = [];
     const a = (paso, t, campo, valor) => lista.push({ paso, t, campo, valor });
-    if (e.fecha && e.fecha > hoy) a(1, 'La fecha del evento todavía no ha llegado.');
+    const fEvento = (s.fechaEvento || e.fecha); if (fEvento && fEvento > hoy) a(1, 'La fecha del evento todavía no ha llegado.');
     if (!hay(e.sector) && !hay(e.direccion) && !hay(e.gps)) a(1, 'No dice en qué lugar fue: falta el sector, la dirección o el punto en el mapa.');
     if (hay(e.gps) && !this._edanLeerGPS(e.gps)) a(1, 'Las coordenadas están mal escritas. Márquelas en el mapa.');
     if (!hay(e.elaboradoPor)) a(1, 'Falta el nombre de quien lo diligencia.');
@@ -12617,7 +13159,9 @@ ${anexo}`;
     const casas = {};
     (censo.length ? this._edanFamilias(censo) : []).forEach(f => {
       const gente = f.idx.map(i => censo[i]), jefes = gente.filter(p => p.parentesco === 'Jefe de hogar').length, x = (e.hogares || []).find(y => y.familia === f.familia) || {};
+      const sinNombre = gente.filter(p => !hay(p.nombres) && !hay(p.apellidos)).length;
       if (!gente.some(p => hay(p.nombres) || hay(p.apellidos))) a(8, 'La familia ' + f.familia + ' no tiene el nombre de nadie.');
+      else if (sinNombre) a(8, 'En la familia ' + f.familia + ' hay ' + sinNombre + ' persona(s) sin nombre.');
       else if (jefes !== 1) a(8, 'La familia ' + f.familia + (jefes ? ' tiene ' + jefes + ' jefes de hogar: debe ser uno.' : ' no tiene jefe de hogar.'));
       const falta = [['zona', 'si es urbano o rural'], ['tipoBien', 'el tipo de bien'], ['estado', 'el estado'], ['tenencia', 'la tenencia']].filter(c => !hay(x[c[0]])).map(c => c[1]);
       if (falta.length) a(8, 'Vivienda de la familia ' + f.familia + ': falta ' + falta.join(', ') + '.');
@@ -12655,7 +13199,7 @@ ${anexo}`;
     const CAMPOS = ['id', 'rev', 'fecha', 'hora', 'tipoEvento', 'eventoOtro', 'departamento', 'municipio', 'sector', 'direccion', 'referencia', 'gps',
       'consecutivoIncidente', 'descripcion', 'magnitud', 'heridos', 'muertos', 'desaparecidos', 'familiasAfectadas', 'personasAfectadas',
       'vivUrbAveriadas', 'vivUrbDestruidas', 'vivRurAveriadas', 'vivRurDestruidas', 'observaciones', 'elaboradoPor', 'cargo', 'entidad',
-      'secciones', 'necesidades', 'personas', 'hogares', 'fotos'];
+      'secciones', 'necesidades', 'personas', 'hogares', 'fotos', 'sello', 'base', 'sellos'];
     const o = {};
     CAMPOS.forEach(k => { if (e[k] !== undefined) o[k] = e[k]; });
     return JSON.parse(JSON.stringify(o));
@@ -12674,17 +13218,21 @@ ${anexo}`;
         try { const c = await this._edanTraerCenso(e.id); edan.personas = c.personas; if (c.hogares) edan.hogares = c.hogares; else delete edan.hogares; }
         catch (x) { console.warn('censo:', x); return false; }  // sin censo confirmado no se envía
       }
-      const resp = await fetch(URL_BACKEND, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ accion: 'guardarEDAN', edan, token: this.config.token || '' }),
-        redirect: 'follow'
-      });
+      const resp = await fetch(URL_BACKEND, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ accion: 'guardarEDAN', edan, token: this.config.token || '' }), redirect: 'follow' });
       let data = null;
       try { data = await resp.json(); } catch (x) { return false; }  // sin confirmación → sigue pendiente
       if (!data || data.ok !== true) {
         this._rechazoEDAN = (data && data.error) || 'error desconocido';
-        if (!this._avisoEnvio) this.toast('El servidor no aceptó el EDAN: ' + this._rechazoEDAN + '. Queda pendiente.', 'error');
+        // Lo que respondió el servidor queda anotado en la ficha, para que la lista lo diga sin volver a preguntar.
+        const ficha = await DB.obtenerEDAN(e.id).catch(() => null);
+        if (ficha && ficha.estado === 'pendiente' && Number(ficha.rev) === Number(edan.rev)) {
+          ficha.rechazo = this._rechazoEDAN;
+          if (data && data.conflicto) { ficha.conflicto = true; ficha.estado = 'borrador'; }  // deja de reintentar solo: hay que decidir
+          if (data && data.eliminado) { ficha.eliminado = true; ficha.estado = 'borrador'; }
+          await DB.guardarEDAN(ficha);
+        }
+        if (!this._avisoEnvio && !(data && (data.conflicto || data.eliminado))) this.toast('El servidor no aceptó el EDAN: ' + this._rechazoEDAN + '. Queda pendiente.', 'error');
         return false;
       }
       // Solo se marca enviado si nadie lo cambió mientras viajaba (mismo rev, sigue pendiente).
@@ -12694,13 +13242,12 @@ ${anexo}`;
         const sinRufe = (edan.hogares || []).length > 0 && data.rufe !== true;
         actual.estado = sinRufe ? 'pendiente' : 'enviado';
         actual.enviadoLocal = new Date().toISOString();
-        // v6.68 (D4): enviado y confirmado → el censo se borra del teléfono (celular de guardia compartido).
-        // v6.69: las fotos subidas pasan a ser URL de Drive (se libera el teléfono); las que
-        // fallaron siguen en el teléfono y se reintentan en el próximo guardado.
+        actual.rechazo = ''; actual.conflicto = false;
+        // v6.69: las fotos subidas pasan a ser URL de Drive (se libera el teléfono); las que fallaron siguen y se reintentan.
         if (Array.isArray(data.fotos) && Array.isArray(actual.fotos)) {
           actual.fotos = actual.fotos.map((ft, i) => (data.fotos[i] ? { seccion: ft.seccion, nota: ft.nota || '', url: data.fotos[i] } : ft));
         }
-        if (Number(data.fotosFallidas) > 0) this.toast('⚠️ ' + data.fotosFallidas + ' foto(s) del EDAN no se pudieron guardar en Drive. Ábralo y toque "Guardar EDAN" para reintentar.', 'error');
+        if (Number(data.fotosFallidas) > 0) this.toast('⚠️ ' + data.fotosFallidas + ' foto(s) del EDAN no se pudieron guardar en Drive. Ábralo y toque "Enviar ahora" para reintentar.', 'error');
         if (sinRufe) {
           actual.rev = Number(actual.rev) + 1;
           await DB.guardarEDAN(actual);
@@ -12711,6 +13258,7 @@ ${anexo}`;
         actual.numPersonas = (edan.personas || []).length;
         actual.censoFuera = actual.numPersonas > 0;
         actual.personas = []; actual.hogares = [];
+        actual.base = Number(actual.rev) || 0; actual.sellos = [];   // desde aquí, otro cambio parte de esta revisión
         await DB.guardarEDAN(actual);
       }
       return true;
@@ -12729,8 +13277,43 @@ ${anexo}`;
     let ok = 0;
     for (const e of lista) { if (await this.sincronizarEDAN(e)) ok++; }
     if (!silencioso && ok) this.toast('✅ ' + ok + ' EDAN enviado(s)', 'exito');
-    if (ok && this.pantallaActual === 'pantallaEDAN') this.cargarListaEDAN();
+    if (ok && this.pantallaActual === 'pantallaEDAN') this.cargarListaEDAN(true);
     return ok;
+  },
+
+  // Botón "Enviar ahora": reintenta uno pendiente, o vuelve a subir uno con fotos que no entraron a Drive.
+  async _edanEnviarAhora(id, btn) {
+    if (!navigator.onLine) { this.toast('Sin señal: se enviará solo cuando haya conexión.', 'error'); return; }
+    await this._conBloqueo(btn, 'Enviando…', async () => {
+      let e = await DB.obtenerEDAN(id).catch(() => null);
+      if (!e) return;
+      if (e.estado === 'enviado' && (e.fotos || []).some(f => f && f.data)) { e.estado = 'pendiente'; e.rev = (Number(e.rev) || 0) + 1; e.sello = this._edanNuevoId(); e.sellos = (e.sellos || []).concat(e.sello).slice(-20); await DB.guardarEDAN(e); }
+      const ok = await this.sincronizarEDAN(await DB.obtenerEDAN(id));
+      this.toast(ok ? '✅ EDAN enviado' : 'No se pudo enviar ahora: ' + (this._rechazoEDAN || 'sin respuesta') + '. Sigue pendiente.', ok ? 'exito' : 'error');
+    });
+    this.cargarListaEDAN(true);
+  },
+
+  // Dos teléfonos cambiaron el mismo EDAN. El usuario decide: quedarse con el del servidor o volver a poner el suyo encima.
+  async _edanResolver(id, btn) {
+    const e = await DB.obtenerEDAN(id).catch(() => null);
+    if (!e) return;
+    if (!navigator.onLine) { this.toast('Necesita señal para ver lo que guardó el otro teléfono.', 'error'); return; }
+    const mio = await this._confirmarAsync('<b>Otro teléfono cambió este EDAN</b><br><br>Puede quedarse con lo del servidor (pierde lo que cambió aquí) o volver a guardar lo suyo encima de lo del otro.',
+      'Guardar lo mío encima', 'Usar lo del servidor');
+    await this._conBloqueo(btn, mio ? 'Guardando…' : 'Trayendo…', async () => {
+      const d = await this._pedir({ accion: 'obtenerEDAN', id }, 60000).catch(() => null);
+      if (d && d.eliminado) { await this._edanSeFue(e); return; }
+      if (!d || d.ok !== true || !d.edan) { this.toast('No hubo respuesta del servidor. Lo suyo sigue aquí.', 'error'); return; }
+      if (!mio) { await this._edanAdoptar(d.edan); this.toast('Ahora tiene lo del servidor', 'exito'); return; }
+      const rev = Number(d.edan.rev) || 0;
+      e.base = rev; e.conflicto = false; e.rechazo = ''; e.estado = 'pendiente'; e.rev = rev + 1;
+      e.sello = this._edanNuevoId(); e.sellos = (e.sellos || []).concat(e.sello).slice(-20);
+      await DB.guardarEDAN(e);
+      const ok = await this.sincronizarEDAN(await DB.obtenerEDAN(id));
+      this.toast(ok ? '✅ Se guardó lo suyo' : 'No se pudo: ' + (this._rechazoEDAN || 'sin respuesta'), ok ? 'exito' : 'error');
+    });
+    this.cargarListaEDAN(true);
   },
 
   // ── Borrar (solo admin, con contraseña, dentro del bloqueo) ──
@@ -12766,6 +13349,7 @@ ${anexo}`;
   _edanIrPaso(n) {
     if (!this._edan) return;
     n = Math.max(1, Math.min(this._EDAN_PASOS.length, Number(n) || 1));
+    this._edanPasosAbiertos = false;
     if (n === 2 && !this._edan.secciones.zonas.length) this._edan.secciones.zonas.push(this._EDAN_PLANTILLAS.zonas());
     if (n === 3) [['personasAfectadas', 'personas'], ['familiasAfectadas', 'familias']].forEach(([campo, que]) => {   // ya se contó por zonas: no se pide otra vez
       const suma = this._edanSumaZonas(this._edan, que);
@@ -12793,6 +13377,7 @@ ${anexo}`;
       let v;
       if (el.type === 'checkbox') v = !!el.checked;
       else if (el.dataset.tipo === 'num') v = this._edanNumero(el.value, Number(el.dataset.max) || 0);
+      else if (el.dataset.tipo === 'dec') v = this._edanDecimal(el.value);
       else if (el.dataset.tipo === 'edad') { const s = String(el.value || '').replace(/[^0-9]/g, ''); v = s === '' ? '' : Math.min(120, Number(s)); }
       else v = el.value;
       this._edanSet(el.dataset.edan, v);
@@ -12810,6 +13395,8 @@ ${anexo}`;
       if (el.dataset.recalc) this._edanPintarTotalesZonas();
       if (el.dataset.rerender && ev.type === 'change') this._edanRender();
     };
+    const info = document.getElementById('edanPasoInfo');
+    if (info && info.dataset.listo !== '1') { info.dataset.listo = '1'; info.addEventListener('click', (ev) => { const b = ev.target.closest && ev.target.closest('[data-edan-accion]'); if (b && this._edan) { ev.preventDefault(); this._edanAccion(b); } }); }
     c.addEventListener('input', onCambio);
     c.addEventListener('change', onCambio);
     c.addEventListener('change', (ev) => {  // v6.69: foto elegida o tomada con la cámara
@@ -12885,6 +13472,9 @@ ${anexo}`;
       this._edanTocado(); this._edanRender();
     } else if (acc === 'copiar') {
       this._edanElegirIncidente();
+    } else if (acc === 'pasos') {
+      this._edanPasosAbiertos = !this._edanPasosAbiertos;
+      this._edanRender();
     } else if (acc === 'paso') {
       this._edanIrPaso(Number(b.dataset.paso));
     } else if (['familia', 'personaFam', 'persona', 'personaCerrar', 'quitarPersona', 'imprimirCenso', 'csvCenso', 'hogar', 'hogarCerrar', 'filaHogar', 'quitarFilaHogar', 'imprimirRufe'].indexOf(acc) !== -1) {
@@ -12970,6 +13560,7 @@ ${anexo}`;
       e.gps = Number(r.gps.lat).toFixed(6) + ',' + Number(r.gps.lng).toFixed(6);
     }
     if (t(r.consecutivo)) e.consecutivoIncidente = t(r.consecutivo);
+    { const f = String(r.fecha || r.fechaCreacion || '').slice(0, 10); if (/^\d{4}-\d{2}-\d{2}$/.test(f)) e.secciones.fechaEvento = f; }
     const clas = Array.isArray(r.clasificacion) ? r.clasificacion : [];
     const tipo = clas.map(c => this._EDAN_MAPA_TIPOS[c]).find(Boolean);
     if (tipo) { e.tipoEvento = tipo; e.eventoOtro = ''; }
@@ -13003,6 +13594,12 @@ ${anexo}`;
     const v = this._edanNumero(this._edanGet(ruta), max);
     return '<div class="edan-campo"><label>' + this._esc(etiqueta) + '</label>'
       + '<input type="text" inputmode="numeric" data-tipo="num" data-edan="' + ruta + '"' + (recalc ? ' data-recalc="1"' : '') + (max ? ' data-max="' + Number(max) + '"' : '') + ' value="' + (v || '') + '" placeholder="0"></div>';
+  },
+  _eDec(ruta, etiqueta, ayuda) {
+    const v = this._edanGet(ruta);
+    return '<div class="edan-campo"><label>' + this._esc(etiqueta) + '</label>'
+      + '<input type="text" inputmode="decimal" data-tipo="dec" data-edan="' + ruta + '" value="' + this._esc(v == null ? '' : v) + '" placeholder="0">'
+      + (ayuda ? '<p class="edan-ayuda">' + this._esc(ayuda) + '</p>' : '') + '</div>';
   },
   _eCont(ruta, etiqueta, ayuda, recalc) {
     const v = this._edanNumero(this._edanGet(ruta));
@@ -13074,8 +13671,9 @@ ${anexo}`;
     if (!this._edan) { this._edan = this._edanVacio(); this._edanPaso = 1; }
     const p = this._edanPaso;
     const nPasos = this._EDAN_PASOS.length;
-    info.innerHTML = '<div class="edan-paso-txt">Paso ' + p + ' de ' + nPasos + ' · <strong>' + this._esc(this._EDAN_PASOS[p - 1]) + '</strong></div>'
-      + '<div class="edan-progreso" aria-hidden="true" style="grid-template-columns:repeat(' + nPasos + ',1fr)">' + this._EDAN_PASOS.map((_, i) => '<i class="' + (i < p ? 'on' : '') + '"></i>').join('') + '</div>';
+    info.innerHTML = '<button type="button" class="edan-paso-txt" data-edan-accion="pasos" aria-expanded="' + (this._edanPasosAbiertos ? 'true' : 'false') + '">Paso ' + p + ' de ' + nPasos + ' · <strong>' + this._esc(this._EDAN_PASOS[p - 1]) + '</strong><span class="edan-paso-chevron" aria-hidden="true">▾</span></button>'
+      + '<div class="edan-progreso" aria-hidden="true" style="grid-template-columns:repeat(' + nPasos + ',1fr)">' + this._EDAN_PASOS.map((_, i) => '<i class="' + (i < p ? 'on' : '') + '"></i>').join('') + '</div>'
+      + (this._edanPasosAbiertos ? '<div class="edan-pasos-lista">' + this._EDAN_PASOS.map((t, i) => '<button type="button" data-edan-accion="paso" data-paso="' + (i + 1) + '"' + (i + 1 === p ? ' aria-current="step"' : '') + '><b>' + (i + 1) + '</b> ' + this._esc(t) + '</button>').join('') + '</div>' : '');
     const C = this._EDAN_CAT;
     const card = (titulo, html, ayuda) => '<section class="edan-card"><h3>' + this._esc(titulo) + '</h3>' + (ayuda ? '<p class="edan-ayuda edan-ayuda-top">' + this._esc(ayuda) + '</p>' : '') + html + '</section>';
     let h = '';
@@ -13084,7 +13682,8 @@ ${anexo}`;
       h += card('Evento', '<div class="edan-campo"><label>Tipo de evento</label><select data-edan="tipoEvento"><option value="">Seleccione…</option>'
         + this._EDAN_EVENTOS_UI.map(t => '<option' + (e.tipoEvento === t ? ' selected' : '') + '>' + this._esc(t) + '</option>').join('') + '</select></div>'
         + '<div id="edanEventoOtroWrap"' + (e.tipoEvento === 'Otro' ? '' : ' style="display:none"') + '>' + this._eTxt('eventoOtro', '¿Cuál evento?', { max: 120 }) + '</div>'
-        + '<div class="edan-2col">' + this._eTxt('fecha', 'Fecha', { tipo: 'date' }) + this._eTxt('hora', 'Hora', { tipo: 'time' }) + '</div>'
+        + '<div class="edan-2col">' + this._eTxt('fecha', 'Fecha de la evaluación', { tipo: 'date' }) + this._eTxt('hora', 'Hora', { tipo: 'time' }) + '</div>'
+        + this._eTxt('secciones.fechaEvento', 'Fecha del evento (si es distinta)', { tipo: 'date', ayuda: 'Cuándo ocurrió lo que se evalúa. Si la deja vacía, se usa la fecha de la evaluación.' })
         + '<button type="button" class="edan-btn-agregar" data-edan-accion="copiar">Copiar datos de un incidente</button>'
         + '<p class="edan-ayuda">Opcional. Toma los datos de un reporte guardado en este teléfono; el reporte no cambia.</p>');
       h += card('Ubicación', '<div class="edan-2col">' + this._eTxt('departamento', 'Departamento', { max: 80 }) + this._eTxt('municipio', 'Municipio', { max: 80 }) + '</div>'
@@ -13139,7 +13738,7 @@ ${anexo}`;
       h += this._eFotos('lineas', 'Fotos de vías y servicios', 'Vías cortadas, postes caídos, daños en acueducto o muelle.');
     } else if (p === 6) {
       h += '<details class="edan-card edan-plegable"><summary>Sector agropecuario (opcional)</summary>' + C.agro.map(([k, t]) => '<div class="edan-bloque"><h4>' + this._esc(t) + '</h4><div class="edan-2col">'
-        + C.agroCampos.map(([c, ct]) => this._eNum('secciones.agro.' + k + '.' + c, ct, false, /^perdida/.test(c) ? 1e12 : 0)).join('') + '</div></div>').join('') + '</details>';
+        + C.agroCampos.map(([c, ct]) => c === 'hectareas' ? this._eDec('secciones.agro.' + k + '.' + c, ct, 'Puede llevar coma: 2,5') : this._eNum('secciones.agro.' + k + '.' + c, ct, false, /^perdida/.test(c) ? 1e12 : 0)).join('') + '</div></div>').join('') + '</details>';
       h += '<details class="edan-card edan-plegable"><summary>Comercio y empresas (opcional)</summary><p class="edan-ayuda">Cuántos establecimientos resultaron afectados, por tipo.</p>'
         + '<div class="edan-2col">' + C.comercio.map(([k, t]) => this._eNum('secciones.comercio.' + k + '.afectados', t)).join('') + '</div></details>';
     } else if (p === 7) {
@@ -13175,6 +13774,7 @@ ${anexo}`;
     }
     cuerpo.innerHTML = h;
     if (p === 2) this._edanPintarTotalesZonas();
+    if (p === 8 && this._edanBuscado) this._edanFiltrarFamilias(this._edanBuscado);
     const ant = document.getElementById('edanBtnAnterior');
     const sig = document.getElementById('edanBtnSiguiente');
     if (ant) { ant.disabled = p <= 1; ant.style.visibility = p <= 1 ? 'hidden' : 'visible'; }
@@ -13353,7 +13953,7 @@ ${anexo}`;
       + this._eSeg(r + 'alojamiento', [['HABITUAL', '', '', 'En su residencia'], ['EVACUADO', '', '', 'Evacuado fuera']], '¿Dónde se aloja ahora?')
       + this._eTxt(r + 'fechaRufe', 'Fecha del registro', { tipo: 'date' })
       + '<details class="edan-plegable"' + (x.cultivos.length || x.animales.length ? ' open' : '') + '><summary>Cultivos y animales perdidos (opcional)</summary>'
-      + filas('cultivos', 'Cultivo', q => this._eTxt(q + 'cultivo', 'Tipo de cultivo', { max: 80 }) + '<div class="edan-2col">' + this._eTxt(q + 'area', 'Área o cantidad', { max: 12 }) + this._eSel(q + 'unidad', 'Unidad', C.unidades) + '</div>', 'Agregar cultivo')
+      + filas('cultivos', 'Cultivo', q => this._eTxt(q + 'cultivo', 'Tipo de cultivo', { max: 80 }) + '<div class="edan-2col">' + this._eDec(q + 'area', 'Área o cantidad', 'Solo el número, con coma si hace falta: 0,5') + this._eSel(q + 'unidad', 'Unidad', C.unidades) + '</div>', 'Agregar cultivo')
       + filas('animales', 'Animales', q => '<div class="edan-2col">' + this._eTxt(q + 'especie', 'Especie', { max: 80 }) + this._eNum(q + 'cantidad', 'Cantidad') + '</div>', 'Agregar animales') + '</details>'
       + this._eArea(r + 'observaciones', 'Observaciones de la familia', '', 450)
       + '<button type="button" class="edan-btn-pri edan-listo" data-edan-accion="hogarCerrar">Listo</button></div>';
@@ -13377,7 +13977,8 @@ ${anexo}`;
     h += '<p class="edan-total">' + fams.length + ' familia(s) · ' + P.length + ' persona(s) · ' + edades.filter(x => x < 18).length + ' menor(es) de 18 · '
       + edades.filter(x => x >= 60).length + ' de 60 o más</p>';
     if (!aviso) h += '<p class="edan-ayuda">Marque la casilla de arriba para empezar.</p>';
-    h += fams.map(f => '<section class="edan-card"><h3>Familia ' + esc(f.familia) + '</h3>' + this._edanHtmlVivienda(e, f.familia) + f.idx.map(i => {
+    if (aviso && fams.length > 3) h += '<div class="edan-buscar-fam"><input type="search" id="edanBuscarFam" placeholder="Buscar por familia, nombre o documento" oninput="app._edanFiltrarFamilias(this.value)" value="' + esc(this._edanBuscado || '') + '"></div>';
+    h += fams.map(f => '<section class="edan-card" data-fam-txt="' + esc(this._normFuerte('familia ' + f.familia + ' ' + f.idx.map(j => [P[j].nombres, P[j].apellidos, P[j].numDoc].join(' ')).join(' '))) + '"><h3>Familia ' + esc(f.familia) + '</h3>' + this._edanHtmlVivienda(e, f.familia) + f.idx.map(i => {
       if (i === this._edanPersonaAbierta) return this._edanEditorPersona(i);
       const p = P[i]; const nombre = [p.nombres, p.apellidos].filter(Boolean).join(' ');
       const det = [p.parentesco, (p.tipoDoc || p.numDoc) ? [p.tipoDoc, p.numDoc].filter(Boolean).join(' ') : '', (p.edad === '' || p.edad == null) ? '' : p.edad + ' años'].filter(Boolean).join(' · ');
@@ -13391,6 +13992,11 @@ ${anexo}`;
     return h;
   },
 
+  _edanFiltrarFamilias(q) {
+    this._edanBuscado = q || '';
+    const t = this._normFuerte(q || '');
+    (document.querySelectorAll('#edanFormCuerpo [data-fam-txt]') || []).forEach(el => { el.style.display = !t || (el.dataset.famTxt || '').indexOf(t) !== -1 ? '' : 'none'; });
+  },
   _edanHtmlVivienda(e, familia) {
     const k = e.hogares.findIndex(x => x.familia === familia), x = e.hogares[k];
     if (this._edanHogarAbierto === familia) return this._edanEditorHogar(k);
@@ -13532,7 +14138,7 @@ ${anexo}`;
       return '<section class="hoja"><header>' + (escudo ? '<img src="' + esc(escudo) + '" alt="">' : '') + '<div><h1>Registro Unifamiliar de Emergencias (RUFE)</h1><div class="sub">Cuerpo de Bomberos Voluntarios de Inírida · Familia ' + esc(h.familia) + parte
         + '</div></div><div class="cod">Campos del formato<br><b>FR-1703-SMD-69</b> versión 01</div></header>'
         + '<table class="cab"><tr><th>Departamento</th><td>' + esc(e.departamento) + '</td><th>Evento</th><td>' + esc(this._edanTitulo(e)) + '</td><th rowspan="2">Fecha RUFE</th><td rowspan="2" class="c">' + dia(h.fechaRufe) + '</td></tr>'
-        + '<tr><th>Municipio</th><td>' + esc(e.municipio) + '</td><th>Fecha evento</th><td>' + dia(e.fecha) + '</td></tr></table>'
+        + '<tr><th>Municipio</th><td>' + esc(e.municipio) + '</td><th>Fecha evento</th><td>' + dia((e.secciones || {}).fechaEvento || e.fecha) + '</td></tr></table>'
         + '<div class="cuatro"><table><tr><th colspan="4">Ubicación del bien</th></tr><tr><td>Urbano</td>' + x(h.zona === 'URBANO') + '<td>Rural</td>' + x(h.zona === 'RURAL') + '</tr>'
         + [['Corregimiento', h.corregimiento], ['Vereda / sector / barrio', h.sector], ['Dirección', h.direccion]].map(r => '<tr><td>' + r[0] + '</td><td colspan="3"><b class="dato">' + esc(r[1]) + '</b></td></tr>').join('')
         + '<tr><th colspan="4">Alojamiento actual</th></tr><tr><td colspan="3">Lugar habitual de su residencia</td>' + x(h.alojamiento === 'HABITUAL') + '</tr><tr><td colspan="3">Evacuado fuera de su residencia</td>' + x(h.alojamiento === 'EVACUADO') + '</tr></table>'
@@ -13741,7 +14347,7 @@ ${anexo}`;
     const salud = (S.salud || []).map(s => tr([esc(s.nombre || '—'), s.servicio ? esc(s.servicio) : '<span class="ne">No evaluado</span>',
       esc(C.saludFlags.filter(([k]) => s[k]).map(([, t]) => t).join(', ') || '—')]));
     const necesidades = (e.necesidades || []).map(x => tr([esc(x.sector || '—'), esc(x.necesidad || '—'), esc((this._edanNumero(x.cantidad) || '') + (x.unidad ? ' ' + x.unidad : '')), esc(x.equipos || '—'), pesos(x.costo)]));
-    const agroFilas = C.agro.map(([k, t]) => { const o = (S.agro || {})[k] || {}; return C.agroCampos.some(([c]) => this._edanNumero(o[c])) ? tr([esc(t)].concat(C.agroCampos.map(([c], i) => i >= 2 ? pesos(o[c]) : num(o[c])))) : ''; }).filter(Boolean);
+    const agroFilas = C.agro.map(([k, t]) => { const o = (S.agro || {})[k] || {}; return C.agroCampos.some(([c]) => this._edanDecimal(o[c])) ? tr([esc(t)].concat(C.agroCampos.map(([c], i) => i >= 2 ? pesos(o[c]) : (c === 'hectareas' ? esc(String(this._edanDecimal(o[c]) || '0').replace('.', ',')) : num(o[c]))))) : ''; }).filter(Boolean);
     const comFilas = C.comercio.map(([k, t]) => { const o = (S.comercio || {})[k] || {}; return this._edanNumero(o.afectados) ? tr([esc(t), num(o.afectados)]) : ''; }).filter(Boolean);
     return this._docEnvolver({
       titulo: 'EDAN — ' + this._edanTitulo(e) + ' — ' + (e.municipio || ''),
@@ -13829,9 +14435,9 @@ document.addEventListener('change', (e) => {
    a segundo plano o se está por cerrar (el WebView de gama baja mata la app sin
    avisar). Mejor un guardado de más que perder un reporte a medio dictar. */
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') app._autoguardarBorrador();
+  if (document.visibilityState === 'hidden') { app._autoguardarBorrador(); app._asistGuardarBorrador(); }
 });
-window.addEventListener('pagehide', () => app._autoguardarBorrador());
+window.addEventListener('pagehide', () => { app._autoguardarBorrador(); app._asistGuardarBorrador(); });
 // v6.67: el EDAN abierto también se guarda como borrador local al ocultar la app.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && app.pantallaActual === 'pantallaEDANForm') app._edanGuardarBorrador();
