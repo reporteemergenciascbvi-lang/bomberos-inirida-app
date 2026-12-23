@@ -1,4 +1,5 @@
-/* Service Worker v6.90 - CBVI Reportes
+/* Service Worker v6.91 - CBVI Reportes
+   v6.91: al tocar Ver, el reporte muestra los vehículos que salieron, quién iba en cada uno (⭐ a cargo) y quién llegó por su cuenta.
    v6.90: la pantalla de revisión se quitó; al tocar Ver se ve lo que le falta al reporte y las fotos a pantalla completa.
    v6.89: actividades con horas, revisión de reportes para la bonificación y mejor abrir sin señal.
    v6.88: reportes repetidos por hora y bomberos; RUFE por familia en el EDAN.
@@ -25,7 +26,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-90';
+const CACHE = 'bomberos-inirida-v6-91';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */

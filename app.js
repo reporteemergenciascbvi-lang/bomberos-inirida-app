@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.90';
+const APP_VERSION = '6.91';
 const APP_VERSION_NOTAS = [
+  'v6.91: Al tocar 👁️ Ver, el reporte ahora muestra qué vehículos salieron, quién iba en cada uno y quién lo dirigió (⭐), y quiénes llegaron por su cuenta. Es la misma información que ya se anota al hacer el reporte; antes no se veía al revisarlo.',
   'v6.90: La pantalla "Revisión para la bonificación" se quitó. Al tocar 👁️ Ver, el reporte muestra arriba lo que le falta para quedar bien diligenciado (tipo, lugar, horas, bomberos, relato, fotos) y las fotos se ven grandes a pantalla completa dentro de la app.',
   'v6.89: Nueva actividad: botones para poner cuánto duró, aviso si las horas quedan muy altas, buscador en la lista y se pueden elegir varias personas de una vez. El comandante revisa los reportes para la bonificación en una sola lista, marcando con un toque cuál es válido. Asistencia de los domingos: ya nadie queda marcado por error y se corrige en la misma pantalla. EDAN: no pisa lo que registró otro teléfono, botón para enviar ahora, se salta entre pasos, buscador de familias, hectáreas con decimales y la fecha del evento aparte. Sin señal, la app abre con los botones funcionando.',
   'v6.88: EDAN: registro RUFE por familia, con los datos de la vivienda, cultivos y animales, y la hoja lista para imprimir. Reportes repetidos: ya no salen solo por estar cerca; se comparan la hora, las salidas y llegadas, y los bomberos que fueron. Copia de seguridad: dice si ya quedó programada.',
@@ -6115,6 +6116,39 @@ const app = {
       ? `<div class="aviso-ambar" style="margin-bottom:12px;"><p style="margin:0 0 6px;font-weight:700;">Para que el reporte quede bien diligenciado, revise:</p><ul style="margin:0;padding-left:20px;">${avisos.map(t => `<li>${app._esc(t)}</li>`).join('')}</ul></div>`
       : `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#dcfce7;color:#14532d;font-weight:700;">El reporte está bien diligenciado. No le falta nada.</div>`;
 
+    // v6.91: Vehículos y personal — el formulario ya captura quién fue en cada vehículo
+    // (⭐ a cargo) y quién llegó por su cuenta; aquí solo se PINTA en modo lectura.
+    // obtenerReporteCompleto devuelve recursos = [{recurso, responsable, personal[]}].
+    const _recursos   = Array.isArray(r.recursos) ? r.recursos : [];
+    const _recVehic   = _recursos.filter(x => x && x.recurso && x.recurso !== 'Personal');
+    const _recCuenta  = _recursos.filter(x => x && x.recurso === 'Personal');
+    const _porSuCuenta = _recCuenta
+      .reduce((acc, x) => acc.concat(x.responsable ? [x.responsable] : [], Array.isArray(x.personal) ? x.personal : []), [])
+      .filter(n => String(n || '').trim());
+    const recursosHTML = (() => {
+      if (!_recVehic.length && !_porSuCuenta.length) {
+        return '<div style="color:#999;font-style:italic;padding:4px;">No se registraron vehículos ni personal.</div>';
+      }
+      const vehicHTML = _recVehic.map(x => {
+        const aCargo = String(x.responsable || '').trim()
+          ? `<div style="margin-top:3px;"><strong>A cargo:</strong> ⭐ ${app._esc(x.responsable)}</div>` : '';
+        const tripul = (Array.isArray(x.personal) ? x.personal : []).filter(n => String(n || '').trim());
+        const tripulHTML = tripul.length
+          ? `<div style="margin-top:3px;"><strong>Tripulación:</strong> ${app._esc(tripul.join(', '))}</div>`
+          : (aCargo ? '' : '<div style="margin-top:3px;color:#999;font-style:italic;">Sin personal anotado</div>');
+        return `<div style="border:1px solid #e5e5e5;border-radius:6px;padding:8px;margin-bottom:6px;background:#fafafa;">
+          <div style="font-weight:700;color:#222;">🚒 ${app._esc(x.recurso)}</div>
+          ${aCargo}${tripulHTML}
+        </div>`;
+      }).join('');
+      const cuentaHTML = _porSuCuenta.length
+        ? `<div style="border:1px dashed #cbd5e1;border-radius:6px;padding:8px;background:#f8fafc;">
+             <div style="font-weight:700;color:#222;">🚶 Llegaron por su cuenta</div>
+             <div style="margin-top:3px;">${app._esc(_porSuCuenta.join(', '))}</div>
+           </div>` : '';
+      return vehicHTML + cuentaHTML;
+    })();
+
     const firmas = r.firmas || {};
     // Si el servidor devolvió URLs de Drive (firmaAfectadoURL / firmaComandanteURL), las usamos
     // cuando no hay base64 local (caso normal en admin: ve el reporte de otro bombero).
@@ -6241,6 +6275,8 @@ const app = {
           ${renderFirma(_srcFirmaCmd, 'Firma del comandante')}
         </div>
       `)}
+
+      ${card('🚒 Vehículos y personal', recursosHTML)}
 
       ${card('💰 Bonificaciones — bomberos que participaron', `
         <div style="font-size:12px;color:#555;background:#f0f7ff;padding:8px;border-radius:4px;margin-bottom:10px;border:1px solid #b0cfe0;">
