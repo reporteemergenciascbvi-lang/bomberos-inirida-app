@@ -21,8 +21,9 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.89';
+const APP_VERSION = '6.90';
 const APP_VERSION_NOTAS = [
+  'v6.90: La pantalla "Revisión para la bonificación" se quitó. Al tocar 👁️ Ver, el reporte muestra arriba lo que le falta para quedar bien diligenciado (tipo, lugar, horas, bomberos, relato, fotos) y las fotos se ven grandes a pantalla completa dentro de la app.',
   'v6.89: Nueva actividad: botones para poner cuánto duró, aviso si las horas quedan muy altas, buscador en la lista y se pueden elegir varias personas de una vez. El comandante revisa los reportes para la bonificación en una sola lista, marcando con un toque cuál es válido. Asistencia de los domingos: ya nadie queda marcado por error y se corrige en la misma pantalla. EDAN: no pisa lo que registró otro teléfono, botón para enviar ahora, se salta entre pasos, buscador de familias, hectáreas con decimales y la fecha del evento aparte. Sin señal, la app abre con los botones funcionando.',
   'v6.88: EDAN: registro RUFE por familia, con los datos de la vivienda, cultivos y animales, y la hoja lista para imprimir. Reportes repetidos: ya no salen solo por estar cerca; se comparan la hora, las salidas y llegadas, y los bomberos que fueron. Copia de seguridad: dice si ya quedó programada.',
   'v6.87: Mapas con foto satelital reciente, nombres de vías y vista de sitios. Actividades: se guardan solas como borrador, muestran cuánto duran y avisan si algo falta o ya se registró. EDAN: marca el punto en el mapa y revisa que las cifras cuadren. Sanciones: muestra cuántas horas quedan antes de registrar.',
@@ -5149,7 +5150,7 @@ const app = {
 
   _resetVistaPanelAdmin() {
     this._vistaPanel('reportes');
-    this._revAbierta = false; this._adminVer = 40;
+    this._adminVer = 40;
     const viendo = document.getElementById('panelAdminViendo');
     const editando = document.getElementById('panelAdminEditando');
     const wrap = document.getElementById('listaReportesAdminWrap');
@@ -5615,7 +5616,7 @@ const app = {
   async cargarReportesAdmin() {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont) return;
-    if (!this._revAbierta) cont.innerHTML = this._skeleton(4);
+    cont.innerHTML = this._skeleton(4);
     try {
       const resp = await fetch(URL_BACKEND, {
         method: 'POST',
@@ -5644,8 +5645,6 @@ const app = {
         cont.innerHTML = '<div style="padding:20px;text-align:center;color:#666;">El servidor respondió correctamente, pero no hay reportes registrados aún.</div>';
         return;
       }
-      this._revRecuperar();
-      this._revVer(!!this._revAbierta);
       this.filtrarAdmin();
       this._animarEntradaLista(cont);   // v6.36: las tarjetas entran escalonadas al cargar (no al filtrar)
     } catch (e) {
@@ -5885,37 +5884,16 @@ const app = {
   },
 
 
-  // ─── Revisión para la bonificación: el comandante marca qué reporte vale ──────────────────
-  _revVer(abierta) {
-    const caja = document.getElementById('revisionCaja'), l = this._reportesAdmin || [];
-    if (!caja) return;
-    if (!l.length || !('huella' in l[0])) { caja.innerHTML = ''; return; }   // servidor sin actualizar
-    this._revAbierta = abierta;
-    document.getElementById('listaReportesTodos').hidden = abierta;
-    if (!abierta) {
-      const meses = this._revMeses(), m = meses.find(x => x.faltan) || meses[0];
-      caja.innerHTML = '<div class="aviso-ambar"><p><b>Revisión para la bonificación</b></p><p>' + (m.faltan ? this._mesTexto(m.mes) + ': faltan ' + m.faltan + ' de ' + m.total + ' reportes por revisar.' : 'Todos los reportes están revisados.') + '</p><button type="button" class="btn-linea" onclick="app._revAbrir()">' + (m.faltan ? 'Revisar' : 'Ver la revisión') + '</button></div>';
-      return;
-    }
-    this._revPintar();
+  // ─── Avisos: lo que le falta a un reporte para quedar bien diligenciado ──────────
+  // Se calculan en el teléfono (no usan backend). Se muestran arriba al tocar "Ver".
+  _avisosDe(r) {
+    if (!r) return [];
+    const todos = this._reportesAdmin || [], repetidos = this._marcarRepetidos(todos);
+    const x = { repetidos, cruces: this._crucesReportes(todos, repetidos), base: new Set(this._rosterVigente().map(n => this._normFuerte(n))), ahora: this._msDe(new Date().toISOString()) };
+    return this._avisosRevision(r, x);
   },
 
-  _revAbrir() {
-    const meses = this._revMeses();
-    this._revMes = (meses.find(x => x.faltan) || meses[0]).mes; this._revUno = null; this._revSaltados = new Set(); this._revDeshacer = null;
-    this._revVer(true); window.scrollTo(0, 0);
-  },
-
-  _mesTexto(m) { const [a, n] = String(m).split('-'); return n ? ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'][n - 1] + ' de ' + a : 'Sin fecha'; },
-  _mesDeReporte(r) { return String(this._isoADatetimeLocal(r.fechaLlamada || r.fechaCreacion) || '').slice(0, 7); },
   _estadoRevision(r) { return r.revision && r.revision.estado && !r.revision.cambio ? r.revision.estado : ''; },
-
-  /* Del más reciente al más viejo, pero primero el mes pasado y los que tengan faltantes. */
-  _revMeses() {
-    const o = {};
-    (this._reportesAdmin || []).forEach(r => { const m = this._mesDeReporte(r), x = o[m] = o[m] || { mes: m, total: 0, faltan: 0 }; x.total++; if (!this._estadoRevision(r)) x.faltan++; });
-    return Object.values(o).sort((a, b) => b.mes.localeCompare(a.mes));
-  },
 
   _msDe(f) { const t = String(this._isoADatetimeLocal(f) || '').slice(0, 16); return t ? Date.parse(t + ':00Z') : NaN; },
 
@@ -5933,7 +5911,6 @@ const app = {
   /* Lo que el comandante tendría que mirar. Sin avisos = listo para validar. No decide nada por sí sola. */
   _avisosRevision(r, x) {
     const a = [], ms = f => this._msDe(f), ll = ms(r.fechaLlamada), sal = ms(r.fechaSalida), lle = ms(r.fechaLlegada), cie = ms(r.fechaCierre), hay = v => String(v || '').trim();
-    if (r.revision && r.revision.cambio) a.push('Cambió después de que lo revisaron (estaba ' + (r.revision.estado === 'VALIDO' ? 'válido' : 'como no válido') + ')');
     (x.repetidos.get(r) || []).forEach(o => a.push('Puede estar repetido con ' + (o.consecutivo || 'otro reporte') + ': ' + this._sonParecidos(this._datosParecido(r), this._datosParecido(o))));
     if (!(r.bonif || []).length) a.push('No dice qué bomberos fueron');
     const raros = !x.base.size ? [] : (r.bonif || []).filter(n => !x.base.has(this._normFuerte(n)));
@@ -5953,180 +5930,7 @@ const app = {
     return a;
   },
 
-  _revDatos() {
-    const todos = this._reportesAdmin, repetidos = this._marcarRepetidos(todos);
-    const x = { repetidos, cruces: this._crucesReportes(todos, repetidos), base: new Set(this._rosterVigente().map(n => this._normFuerte(n))), ahora: this._msDe(new Date().toISOString()) };
-    const d = { listos: [], mirar: [], hechos: [], avisos: new Map() };
-    todos.filter(r => this._mesDeReporte(r) === this._revMes).sort((a, b) => this._msDe(a.fechaLlamada) - this._msDe(b.fechaLlamada)).forEach(r => {
-      const av = this._avisosRevision(r, x); d.avisos.set(r, av);
-      (this._estadoRevision(r) ? d.hechos : av.length ? d.mirar : d.listos).push(r);
-    });
-    return d;
-  },
-
   _revCuando(r) { const f = String(this._isoADatetimeLocal(r.fechaLlamada) || ''); return f ? this._fechaCorta(f) + ', ' + this._hora12(f.slice(11, 16)) : 'Sin fecha'; },
-  _revLinea(r) { const e = v => app._esc(v); return '<b>' + e(r.consecutivo || '(sin consecutivo)') + '</b><span>' + e(this._revCuando(r)) + '</span><span>' + e([(r.clasificacion || []).join(', '), r.direccion, r.barrio].filter(Boolean).join('. ')) + '</span><span>' + (r.bonif && r.bonif.length ? e(r.bonif.join(', ')) : 'Sin bomberos') + '</span>'; },
-
-  _revPintar() {
-    const caja = document.getElementById('revisionCaja'), d = this._revD = this._revDatos(), e = v => app._esc(v), meses = this._revMeses(), id = r => ' data-id="' + e(r.id) + '"';
-    const val = d.hechos.filter(r => r.revision.estado === 'VALIDO').length, total = d.hechos.length + d.listos.length + d.mirar.length, no = d.hechos.length - val;
-    const uno = this._revUno && this._reportesAdmin.find(r => String(r.id) === this._revUno);
-    const cab = '<div class="rev-cab">' + (uno ? '' : '<h3>Revisión para la bonificación</h3><label>Mes<select onchange="app._revMes=this.value;app._revUno=null;app._revDeshacer=null;app._revPintar()">' + meses.map(m => '<option value="' + e(m.mes) + '"' + (m.mes === this._revMes ? ' selected' : '') + '>' + this._mesTexto(m.mes) + (m.faltan ? ' (faltan ' + m.faltan + ')' : ' (listo)') + '</option>').join('') + '</select></label>')
-      + '<p role="status">' + d.hechos.length + ' de ' + total + ' revisados: ' + val + (val === 1 ? ' válido' : ' válidos') + ', ' + no + (no === 1 ? ' no válido' : ' no válidos') + '.</p><progress max="' + (total || 1) + '" value="' + d.hechos.length + '" aria-label="Avance de la revisión"></progress><p id="revGuardado" role="status"></p>' + this._revHtmlDeshacer() + '</div>';
-    if (uno) { caja.innerHTML = cab + this._revTarjeta(uno, d); this._revPintarGuardado(); this._cargarFotosParejas(); return; }
-    caja.innerHTML = cab
-      + (d.mirar.length ? '<section class="rev-sec"><h4>Con algo por mirar: ' + d.mirar.length + '</h4><p>Se muestran uno por uno, con lo que hay que revisar.</p><button type="button" class="btn-linea lleno" onclick="app._revSiguiente()">Revisar uno por uno</button></section>' : '')
-      + (d.listos.length ? '<section class="rev-sec"><h4>Completos: ' + d.listos.length + '</h4><p>Tienen lugar, horas en orden, relato, fotos y bomberos, y no se parecen a otro. Quite la marca del que no quiera validar todavía.</p>'
-        + d.listos.map(r => '<div class="rev-fila"><label><input type="checkbox" checked' + id(r) + ' onchange="app._revContar()"><span class="solo-lector">Validar ' + e(r.consecutivo) + '</span></label><button type="button"' + id(r) + ' onclick="app._revMostrar(this.dataset.id)">' + this._revLinea(r) + '</button></div>').join('')
-        + '<button type="button" class="btn-linea lleno" id="revValidar" onclick="app._revValidarListos()">Marcar ' + d.listos.length + (d.listos.length === 1 ? ' como válido' : ' como válidos') + '</button></section>' : '')
-      + (!d.mirar.length && !d.listos.length ? '<section class="rev-sec"><h4>Mes revisado</h4><p>Ya puede sacar la planilla.</p></section>' : '')
-      + '<section class="rev-sec"><button type="button" class="btn-linea" onclick="app._revPlanilla()">Imprimir la planilla del mes</button><button type="button" class="btn-linea" onclick="app._revCsv()">Descargar para Excel</button></section>'
-      + (d.hechos.length ? '<details class="rev-sec"><summary>Ya revisados: ' + d.hechos.length + '</summary>' + d.hechos.map(r => '<div class="rev-fila"><button type="button"' + id(r) + ' onclick="app._revMostrar(this.dataset.id)"><i class="rev-estado' + (r.revision.estado === 'VALIDO' ? '' : ' no') + '">' + (r.revision.estado === 'VALIDO' ? 'Válido' : 'No válido: ' + e(r.revision.motivo)) + '</i>' + this._revLinea(r) + (r.revision.por ? '<span>Revisó: ' + e(r.revision.por) + '</span>' : '') + '</button></div>').join('') + '</details>' : '')
-      + '<button type="button" class="btn-linea" onclick="app._revVer(false)">Volver a los reportes</button>';
-    this._revPintarGuardado();
-  },
-
-  _revTarjeta(r, d) {
-    const e = v => app._esc(v), av = d.avisos.get(r) || [], est = this._estadoRevision(r), pos = d.mirar.indexOf(r), h = f => { const t = String(this._isoADatetimeLocal(f) || ''); return t ? this._hora12(t.slice(11, 16)) : 'no dice'; };
-    return '<section class="rev-uno" aria-label="Reporte por revisar">' + (pos >= 0 ? '<p>Quedan ' + d.mirar.length + ' por mirar</p>' : '') + '<h4>' + e(r.consecutivo || '(sin consecutivo)') + '</h4>'
-      + (est ? '<p><i class="rev-estado' + (est === 'VALIDO' ? '' : ' no') + '">' + (est === 'VALIDO' ? 'Válido' : 'No válido: ' + e(r.revision.motivo)) + '</i>' + (r.revision.por ? ' Revisó: ' + e(r.revision.por) : '') + '</p>' : '')
-      + (av.length ? '<ul class="aviso-ambar">' + av.map(t => '<li>' + e(t) + '</li>').join('') + '</ul>' : '')
-      + '<p><b>' + e((r.clasificacion || []).join(', ') || 'Sin tipo') + '</b></p><p>' + e(this._revCuando(r)) + '</p><p>' + ['Salida: ' + h(r.fechaSalida), 'llegada: ' + h(r.fechaLlegada), 'cierre: ' + h(r.fechaCierre)].join(', ') + '</p>'
-      + '<p>' + e([r.direccion, r.barrio, r.municipio].filter(Boolean).join(', ') || 'Sin lugar') + '</p><p><b>Bomberos (' + (r.bonif || []).length + '):</b> ' + e((r.bonif || []).join(', ') || 'ninguno') + '</p>'
-      + '<p><b>Relato:</b> ' + e(r.narrativa || 'no tiene') + '</p>' + (r.acciones ? '<p><b>Acciones:</b> ' + e(r.acciones) + '</p>' : '') + '<p>Lo llenó: ' + e(r.operador || r.operadorEmail || 'no dice') + '</p>'
-      + (r.numFotos ? '<div class="rep-fotos" data-rep="' + e(r.id) + '" data-num="' + e(r.consecutivo) + '"><span>Cargando fotos…</span></div>' : '')
-      + '<div class="rev-dos"><button type="button" class="si" onclick="app._revDecidir(\'VALIDO\')">Válido</button><button type="button" class="no" onclick="app._revDecidir(\'NO_VALIDO\')">No válido</button></div>'
-      + (est ? '<button type="button" class="btn-linea" onclick="app._revDecidir(\'PENDIENTE\')">Dejarlo sin revisar</button>' : d.mirar.length > 1 || pos < 0 ? '<button type="button" class="btn-linea" onclick="app._revSaltar()">' + (pos >= 0 ? 'Dejarlo para después' : 'Volver a la revisión') + '</button>' : '')
-      + '<button type="button" class="btn-linea" data-id="' + e(r.id) + '" onclick="app.verReporteAdmin(this.dataset.id)">Ver el reporte completo</button><button type="button" class="btn-linea" onclick="app._revUno=null;app._revPintar()">Salir de este reporte</button></section>';
-  },
-
-  _revMostrar(id) { this._revUno = String(id); this._revPintar(); document.getElementById('revisionCaja').scrollIntoView({ block: 'start' }); },
-
-  _revSiguiente() {
-    const d = this._revDatos(), s = d.mirar.find(r => !this._revSaltados.has(String(r.id)));
-    if (s) return this._revMostrar(s.id);
-    this._revSaltados.clear(); this._revUno = null; this._revPintar();
-    this.toast(d.mirar.length ? 'Quedaron ' + d.mirar.length + ' para después' : 'Listo: no queda ninguno por mirar', d.mirar.length ? 'info' : 'exito');
-  },
-
-  _revSaltar() { if (!this._revD.mirar.some(r => String(r.id) === this._revUno)) { this._revUno = null; this._revPintar(); return; } this._revSaltados.add(this._revUno); this._revSiguiente(); },
-
-  async _revDecidir(estado) {
-    const id = this._revUno, pendiente = this._revD.mirar.some(r => String(r.id) === id);
-    const motivo = estado === 'NO_VALIDO' ? await this._revMotivo() : '';
-    if (motivo === null || this._revUno !== id) return;
-    this._revAplicar([id], estado, motivo);
-    if (pendiente) this._revSiguiente(); else { this._revUno = null; this._revPintar(); }
-  },
-
-  _revMotivo() {
-    return new Promise(listo => {
-      const modal = document.createElement('div');
-      modal.className = 'cbvi-modal-js elegir-varias';
-      modal.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Por qué no es válido"><h3>¿Por qué no es válido?</h3>' + ['Está repetido', 'No fue una emergencia', 'Faltan datos', 'No fueron esos bomberos'].map(m => '<button type="button" class="btn-linea" data-m="' + m + '">' + m + '</button>').join('')
-        + '<label style="margin-top:12px">Otro motivo<input type="text" maxlength="200"></label><button type="button" class="btn-linea lleno" data-ok>Guardar ese motivo</button><button type="button" class="btn-linea" data-no>Cancelar</button></div>';
-      document.body.appendChild(modal);
-      const fin = m => { this._cerrarModalJS(modal); listo(m); }, otro = modal.querySelector('input');
-      modal.querySelectorAll('[data-m]').forEach(b => { b.onclick = () => fin(b.dataset.m); });
-      modal.querySelector('[data-ok]').onclick = () => { if (otro.value.trim()) fin(otro.value.trim()); else { this.toast('Escriba el motivo', 'error'); otro.focus(); } };
-      modal.querySelector('[data-no]').onclick = () => fin(null);
-    });
-  },
-
-  _revContar() { const n = document.querySelectorAll('#revisionCaja .rev-fila input:checked').length, b = document.getElementById('revValidar'); b.disabled = !n; b.textContent = n ? 'Marcar ' + n + (n === 1 ? ' como válido' : ' como válidos') : 'Marque al menos uno'; },
-
-  _revValidarListos() {
-    const ids = [...document.querySelectorAll('#revisionCaja .rev-fila input:checked')].map(c => c.dataset.id);
-    if (ids.length) { this._revAplicar(ids, 'VALIDO', ''); this._revPintar(); document.getElementById('revisionCaja').scrollIntoView({ block: 'start' }); }
-  },
-
-  /* La decisión se ve al instante y se guarda por detrás: con mala señal no hay que esperar entre un reporte y otro. */
-  _revAplicar(ids, estado, motivo) {
-    const antes = [], r = id => this._reportesAdmin.find(x => String(x.id) === id);
-    ids.forEach(id => { const x = r(id); if (!x) return; antes.push({ id, consecutivo: x.consecutivo, revision: x.revision }); this._revEncolar(x, estado, motivo); });
-    this._revDeshacer = { antes, texto: antes.length === 1 ? (antes[0].consecutivo || 'El reporte') + (estado === 'VALIDO' ? ' quedó válido.' : estado === 'PENDIENTE' ? ' quedó sin revisar.' : ' quedó como no válido.') : antes.length + ' reportes quedaron válidos.' };
-    this._revEnviar();
-  },
-
-  _revEncolar(x, estado, motivo) {
-    x.revision = estado === 'PENDIENTE' ? null : { estado, motivo, por: '', cambio: false };
-    this._revCola = this._revCola.filter(c => c.id !== String(x.id)).concat({ id: String(x.id), estado, motivo, huella: x.huella });
-    DB.guardarConfig('revisionCola', this._revCola).catch(() => {});
-  },
-
-  _revHtmlDeshacer() { return this._revDeshacer ? '<div class="rev-deshacer"><span>' + app._esc(this._revDeshacer.texto) + '</span><button type="button" onclick="app._revVolverAtras()">Deshacer</button></div>' : ''; },
-
-  _revVolverAtras() {
-    const d = this._revDeshacer; if (!d) return;
-    this._revDeshacer = null;
-    d.antes.forEach(a => { const x = this._reportesAdmin.find(r => String(r.id) === a.id), v = a.revision; if (!x) return; this._revEncolar(x, v && !v.cambio ? v.estado : 'PENDIENTE', v && !v.cambio ? v.motivo : ''); });
-    if (d.antes.length === 1) this._revUno = d.antes[0].id;
-    this._revPintar(); this._revEnviar();
-  },
-
-  _revCola: [],
-  async _revEnviar() {
-    if (this._revEnviando) return;
-    this._revEnviando = true; this._revError = '';
-    try {
-      while (this._revCola.length) {
-        this._revPintarGuardado();
-        const lote = this._revCola.slice(0, 100), d = await this._pedir({ accion: 'revisarReportes', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '', decisiones: lote }, 60000);
-        if (!d.ok) throw new Error(d.error || 'el servidor no respondió');
-        this._revCola = this._revCola.filter(c => !lote.includes(c));   // si cambió de opinión mientras tanto, esa decisión sigue en la cola
-        DB.guardarConfig('revisionCola', this._revCola).catch(() => {});
-        const g = d.guardados || {}, lista = this._reportesAdmin || [];
-        Object.keys(g).forEach(id => { const x = lista.find(r => String(r.id) === id); if (x && x.revision && !this._revCola.some(c => c.id === id)) x.revision = g[id].estado === 'PENDIENTE' ? null : g[id]; });
-        const mal = (d.cambiaron || []).concat(d.faltan || []);
-        if (mal.length) { mal.forEach(id => { const x = lista.find(r => String(r.id) === id); if (x) x.revision = null; }); this.toast((mal.length === 1 ? 'Un reporte cambió' : mal.length + ' reportes cambiaron') + ' mientras revisaba: se cargan de nuevo', 'error'); await this.cargarReportesAdmin(); }
-      }
-    } catch (e) { this._revError = /fetch|abort|network/i.test(e.message + e.name) ? 'no hay señal' : e.message; }
-    this._revEnviando = false; this._revPintarGuardado();
-  },
-
-  _revPintarGuardado() {
-    const el = document.getElementById('revGuardado'), n = this._revCola.length; if (!el) return;
-    el.innerHTML = this._revError && n ? '<b>Sin guardar: ' + n + '</b> (' + app._esc(this._revError) + '). Quedan en este teléfono. <button type="button" class="btn-linea" onclick="app._revEnviar()">Guardar ahora</button>' : n ? 'Guardando ' + n + '…' : 'Todo guardado.';
-  },
-
-  async _revRecuperar() {
-    if (this._revCola.length) return this._revEnviar();
-    let c = []; try { c = await DB.obtenerConfig('revisionCola') || []; } catch (e) {}
-    if (!c.length) return;
-    this._revCola = c;
-    c.forEach(d => { const x = (this._reportesAdmin || []).find(r => String(r.id) === d.id); if (x) x.revision = d.estado === 'PENDIENTE' ? null : { estado: d.estado, motivo: d.motivo, por: '', cambio: false }; });
-    this._revEnviar();
-  },
-
-  _revFilas() {
-    const l = this._reportesAdmin.filter(r => this._mesDeReporte(r) === this._revMes).sort((a, b) => this._msDe(a.fechaLlamada) - this._msDe(b.fechaLlamada)), v = l.filter(r => this._estadoRevision(r) === 'VALIDO'), por = {};
-    v.forEach(r => [...new Set(r.bonif || [])].forEach(n => { const k = this._normFuerte(n), x = por[k] = por[k] || { n, c: [] }; if (!x.c.includes(r.consecutivo)) x.c.push(r.consecutivo); }));
-    return { validos: v, no: l.filter(r => this._estadoRevision(r) === 'NO_VALIDO'), faltan: l.filter(r => !this._estadoRevision(r)), gente: Object.values(por).sort((a, b) => b.c.length - a.c.length || a.n.localeCompare(b.n)) };
-  },
-
-  _revPlanilla() {
-    const f = this._revFilas(), e = v => app._esc(v), fila = (r, i, x) => '<tr><td>' + (i + 1) + '</td><td>' + e(r.consecutivo) + '</td><td>' + e(this._revCuando(r)) + '</td><td>' + e((r.clasificacion || []).join(', ')) + '</td><td>' + e([r.direccion, r.barrio].filter(Boolean).join(', ')) + '</td><td>' + e(x) + '</td></tr>';
-    const w = window.open('', '_blank', 'width=900,height=1200');
-    if (!w) { this.toast('El navegador bloqueó la ventana. Permita ventanas emergentes e intente otra vez.', 'error'); return; }
-    try { w.opener = null; } catch (err) {}
-    w.document.write(this._docEnvolver({ css: '.doc-contenido table{width:100%!important}', titulo: 'Planilla ' + this._mesTexto(this._revMes), documento: 'Planilla de emergencias válidas para la bonificación', rotulo: 'Mes', numero: this._mesTexto(this._revMes),
-      intro: f.validos.length + ' emergencias válidas, ' + f.no.length + ' no válidas' + (f.faltan.length ? ' y ' + f.faltan.length + ' SIN REVISAR: esta planilla todavía no es definitiva.' : '.'),
-      cuerpo: '<h2 class="sec">Emergencias válidas por bombero</h2><table><tr><th>#</th><th>Bombero</th><th>Emergencias</th><th>Reportes</th></tr>' + (f.gente.map((g, i) => '<tr><td>' + (i + 1) + '</td><td>' + e(g.n) + '</td><td>' + g.c.length + '</td><td>' + e(g.c.join(', ')) + '</td></tr>').join('') || '<tr><td colspan="4">Ninguna</td></tr>') + '</table>'
-        + '<h2 class="sec">Reportes válidos (' + f.validos.length + ')</h2><table><tr><th>#</th><th>Reporte</th><th>Fecha</th><th>Tipo</th><th>Lugar</th><th>Bomberos</th></tr>' + f.validos.map((r, i) => fila(r, i, (r.bonif || []).join(', '))).join('') + '</table>'
-        + (f.no.length ? '<h2 class="sec">No válidos (' + f.no.length + ')</h2><table><tr><th>#</th><th>Reporte</th><th>Fecha</th><th>Tipo</th><th>Lugar</th><th>Motivo</th></tr>' + f.no.map((r, i) => fila(r, i, r.revision.motivo)).join('') + '</table>' : '')
-        + (f.faltan.length ? '<h2 class="sec">Sin revisar (' + f.faltan.length + ')</h2><p>' + e(f.faltan.map(r => r.consecutivo).join(', ')) + '</p>' : '')
-        + '<div style="margin-top:42pt;width:240pt;border-top:.8pt solid #333;padding-top:4pt;break-inside:avoid;">Comandante: firma y nombre</div>' }));
-    w.document.close(); this._imprimirCuandoCarguenImagenes(w, 10000);
-  },
-
-  _revCsv() {
-    const f = this._revFilas(), celda = v => { let s = String(v == null ? '' : v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
-    const filas = [['Reporte', 'Fecha', 'Tipo', 'Lugar', 'Bomberos', 'Estado', 'Motivo', 'Revisó']].concat([].concat(f.validos, f.no, f.faltan).map(r => { const s = this._estadoRevision(r); return [r.consecutivo, String(this._isoADatetimeLocal(r.fechaLlamada) || '').replace('T', ' '), (r.clasificacion || []).join(', '), [r.direccion, r.barrio].filter(Boolean).join(', '), (r.bonif || []).join(', '), s === 'VALIDO' ? 'Válido' : s ? 'No válido' : 'Sin revisar', s ? r.revision.motivo : '', s ? r.revision.por : '']; }),
-      [[], ['Bombero', 'Emergencias válidas']], f.gente.map(g => [g.n, g.c.length]));
-    const url = URL.createObjectURL(new Blob(['\ufeff' + filas.map(x => x.map(celda).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' })), a = document.createElement('a');
-    a.href = url; a.download = 'revision_' + (this._revMes || 'sin_fecha') + '.csv'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
-  },
-
   renderizarListaAdmin(filtro = '') {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont || !this._reportesAdmin) return;
@@ -6276,7 +6080,8 @@ const app = {
     }
 
     // Renderizar contenido
-    cont.innerHTML = this._renderDetalleReporteAdmin(r);
+    const avisos = this._avisosDe(rBase);
+    cont.innerHTML = this._renderDetalleReporteAdmin(r, avisos);
 
     // Cargar chips de bomberos para bonificaciones (asíncrono, no bloquea render)
     this._cargarBomberosBonifAdmin(r.id);
@@ -6287,12 +6092,11 @@ const app = {
     document.getElementById('listaReportesAdminWrap').style.display = 'block';
     this._animarEntrada(document.getElementById('listaReportesAdminWrap'));   // v6.11
     this._reporteAdminViendo = null;
-    if (this._revAbierta) document.getElementById('revisionCaja').scrollIntoView({ block: 'start' });
   },
 
   // Renderiza el HTML de detalle de un reporte (read-only) — incluye todas
   // las secciones del formulario más fotos clickeables (se abren a tamaño real).
-  _renderDetalleReporteAdmin(r) {
+  _renderDetalleReporteAdmin(r, avisos) {
     const fmt = (v) => (v === null || v === undefined || v === '') ? '<span style="color:#999;">—</span>' : app._esc(v);
     const fecha = (v) => {
       if (!v) return '—';
@@ -6300,19 +6104,16 @@ const app = {
     };
     const lista = (arr) => (arr && arr.length) ? arr.map(x => app._esc(x)).join(', ') : '—';
 
-    const fotos = (r.fotos || []).map(u => this._imgDrive(u));
+    const fotos = (r.fotos || []);
     const fotosHTML = fotos.length === 0
       ? '<div style="color:#999;font-style:italic;padding:8px;">Sin fotografías</div>'
-      : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;">${
-          fotos.map((url, i) => `
-            <a href="${app._esc(url)}" target="_blank" style="display:block;border:1px solid #ccc;border-radius:6px;overflow:hidden;text-decoration:none;">
-              <img src="${app._esc(url)}" alt="Foto ${i+1}"
-                   style="width:100%;height:120px;object-fit:cover;background:#f0f0f0;display:block;"
-                   onerror="this.style.display='none';this.parentNode.innerHTML+='<div style=&quot;padding:8px;color:#c00;font-size:11px;&quot;>No se pudo cargar la foto ${i+1}</div>';">
-              <div style="padding:4px;font-size:11px;text-align:center;background:#f8f8f8;color:#333;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg> Foto ${i+1}</div>
-            </a>
-          `).join('')
+      : `<div class="rep-fotos" data-num="${app._esc(r.consecutivo || '')}">${
+          fotos.map((u, i) => `<button type="button" class="rep-foto" data-url="${app._esc(u)}" aria-label="Ampliar foto ${i + 1} de ${app._esc(r.consecutivo || 'reporte')}" onclick="app._verFotoRep(this)"><img loading="lazy" alt="" src="${app._esc(this._imgDrive(u).replace('sz=w1600', 'sz=w400'))}" onerror="this.parentElement.classList.add('sin')"></button>`).join('')
         }</div>`;
+
+    const avisosHTML = (avisos && avisos.length)
+      ? `<div class="aviso-ambar" style="margin-bottom:12px;"><p style="margin:0 0 6px;font-weight:700;">Para que el reporte quede bien diligenciado, revise:</p><ul style="margin:0;padding-left:20px;">${avisos.map(t => `<li>${app._esc(t)}</li>`).join('')}</ul></div>`
+      : `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#dcfce7;color:#14532d;font-weight:700;">El reporte está bien diligenciado. No le falta nada.</div>`;
 
     const firmas = r.firmas || {};
     // Si el servidor devolvió URLs de Drive (firmaAfectadoURL / firmaComandanteURL), las usamos
@@ -6349,6 +6150,8 @@ const app = {
       <div style="font-size:12px;color:#666;margin-bottom:12px;">
         ID: <code>${app._esc(r.id)}</code> · Estación: ${fmt(r.estacion)}
       </div>
+
+      ${avisosHTML}
 
       ${card('🕐 Fechas y reportante', `
         ${fila('Creación', fecha(r.fechaCreacion))}
