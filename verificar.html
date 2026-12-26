@@ -70,8 +70,8 @@ footer { font-size: 13px; color: var(--gris); text-align: center; padding: 6px 1
   function vacio(v) { return v === null || v === undefined || String(v).trim() === ''; }
   function fecha(s) {
     if (!s) return '—';
-    var d = new Date(s);
-    return isNaN(d.getTime()) ? String(s) : d.toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' });
+    var d = new Date(s), p = function (n) { return String(n).padStart(2, '0'); };
+    return isNaN(d.getTime()) ? String(s) : d.getDate() + '/' + p(d.getMonth() + 1) + '/' + p(d.getFullYear() % 100) + ', ' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
   function huellaBonita(h) { h = String(h || ''); return h.length === 8 ? h.slice(0, 4) + '-' + h.slice(4) : h; }
   function campo(padre, rotulo, valor) {
@@ -178,7 +178,7 @@ footer { font-size: 13px; color: var(--gris); text-align: center; padding: 6px 1
       bloqueKv('Ubicación', [['Dirección', r.direccion], ['Barrio / sector', r.barrio], ['Municipio', r.municipio], ['Localidad / zona', r.localidad], ['Referencia', r.referencia]]),
       bloqueTexto('Descripción', [['Narrativa inicial', r.narrativa], ['Condiciones al llegar', r.condiciones]]),
       recursos,
-      bloqueKv('Personal', [['Total de personal', r.totalPersonal || ''], ['Comandante', [r.comandanteNombre, r.comandanteGrado].filter(function (t) { return !vacio(t); }).join(' · ')], ['Cédula del comandante', r.comandanteCC]]),
+      bloqueKv('Personal', [['Total de personal', r.totalPersonal || ''], [r.firmaLlena ? 'Llenó el reporte' : 'Comandante', [r.comandanteNombre, r.comandanteGrado].filter(function (t) { return !vacio(t); }).join(' · ')], [r.firmaLlena ? 'Cédula de quien lo llenó' : 'Cédula del comandante', r.comandanteCC], ['Comandante de incidente', r.comandanteIncidente]]),
       bloqueKv('Diagnóstico', cifras.concat([['Pérdida estimada', perdida], ['Zona / punto de origen', r.zonaOrigen], ['Áreas afectadas', r.areasAfectadas]])),
       bloqueKv('Afectado / propietario', [['Nombre', r.afectadoNombre], ['Cédula', r.afectadoCC]]),
       bloqueTexto('Acciones', [['Estrategias y tácticas empleadas', r.acciones]]),

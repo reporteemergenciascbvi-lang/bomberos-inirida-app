@@ -21,8 +21,13 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.91';
+const APP_VERSION = '6.94';
+// Reportes creados desde aquí: firma quien llena el reporte. Los anteriores conservan «Comandante del incidente». Misma fecha en Codigo.gs.
+const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v6.94: Las horas van en formato militar en toda la app: 1700 son las 5 de la tarde. El reporte lo firma quien lo llena, y es obligatorio marcar con ⭐ a quien dirigió.',
+  'v6.93: En cada casilla de personal va una sola persona y debe ser de la base: al escribir sale la lista, también sin señal. Si alguien falta, toque No está en la lista y ponga su cédula. Los administradores tienen en el Panel, pestaña Personal, la tarjeta Nombres por corregir para arreglar los nombres viejos de una vez.',
+  'v6.92: Al buscar una persona ya solo salen los nombres de la base, y puede escribir nombre y apellido en cualquier orden. En Operatividad cada persona sale en una sola tarjeta, siempre con su nombre de la base, y el resumen por bombero de la hoja vuelve a actualizarse.',
   'v6.91: Al tocar 👁️ Ver, el reporte ahora muestra qué vehículos salieron, quién iba en cada uno y quién lo dirigió (⭐), y quiénes llegaron por su cuenta. Es la misma información que ya se anota al hacer el reporte; antes no se veía al revisarlo.',
   'v6.90: La pantalla "Revisión para la bonificación" se quitó. Al tocar 👁️ Ver, el reporte muestra arriba lo que le falta para quedar bien diligenciado (tipo, lugar, horas, bomberos, relato, fotos) y las fotos se ven grandes a pantalla completa dentro de la app.',
   'v6.89: Nueva actividad: botones para poner cuánto duró, aviso si las horas quedan muy altas, buscador en la lista y se pueden elegir varias personas de una vez. El comandante revisa los reportes para la bonificación en una sola lista, marcando con un toque cuál es válido. Asistencia de los domingos: ya nadie queda marcado por error y se corrige en la misma pantalla. EDAN: no pisa lo que registró otro teléfono, botón para enviar ahora, se salta entre pasos, buscador de familias, hectáreas con decimales y la fecha del evento aparte. Sin señal, la app abre con los botones funcionando.',
@@ -198,7 +203,7 @@ const APP_VERSION_NOTAS = [
   'v5.81: El llamado a lista ahora va por rangos: OFICIALES (Capitán, Teniente, Subteniente) → SUBOFICIALES (Sargento, Cabo) → BOMBEROS → ASPIRANTES. Dentro de cada rango se respeta el orden de las filas de la hoja Personal_CBVI (1, 2, 3...): ordena la hoja y la app llama a lista en ese orden.',
   'v5.81: Al marcar a alguien "C/excusa" se abre al instante el cuadro para escribir la observación (motivo de la excusa) — ya no toca guardar y luego editar el domingo. La observación queda visible bajo el nombre y se corrige tocándola.',
   'v5.81: Nuevos rangos disponibles al registrar bombero: Subteniente y Cabo.',
-  'v5.76: NUEVO: alerta de sanciones por correo. Cada viernes 9:30 AM la estación recibe el resumen de unidades que deben horas y cada deudor su recordatorio personal. El admin también puede enviarla al instante desde Configuración → Zona Administrador.',
+  'v5.76: NUEVO: alerta de sanciones por correo. Cada viernes a las 09:30 la estación recibe el resumen de unidades que deben horas y cada deudor su recordatorio personal. El admin también puede enviarla al instante desde Configuración → Zona Administrador.',
   'v5.76: El servidor ahora deja registro permanente de seguridad (intentos no autorizados y acciones administrativas) y avisa por correo a la estación si detecta actividad sospechosa.',
   'v5.75: Nueva cuenta de administración habilitada (Tesorería CBVI) para apoyar la gestión de la estación.',
   'v5.74: Corregido (importante): si el servidor rechazaba un reporte (mala señal, mantenimiento…), la app lo marcaba como "Enviado" igual y el reporte se perdía en silencio. Ahora queda "Pendiente" y se reenvía solo al volver la señal — sin duplicarse.',
@@ -357,7 +362,7 @@ const PASOS_FORM = [
   { id: 'causa', si: 'causa', titulo: '¿Por qué ocurrió?', ayuda: 'Marque la causa y anote lo que la apoya.' },
   { id: 'orgs', si: 'orgs', titulo: '¿Quién más apoyó?', ayuda: 'Agregue cada entidad o persona.' },
   { id: 'notas', titulo: 'Observaciones y recomendaciones', ayuda: 'Opcional. Si no hay nada más, siga.' },
-  { id: 'firma', titulo: 'Firma del comandante', ayuda: 'Revise los datos de quien autoriza el reporte y firme.' },
+  { id: 'firma', titulo: 'Firma de quien llena el reporte', ayuda: 'Revise su nombre, grado y cédula, y firme.' },
   { id: 'revisar', titulo: 'Revise y envíe', ayuda: 'Toque cualquier línea para cambiarla.' }
 ];
 const PREGUNTAS_FORM = [
@@ -625,8 +630,8 @@ const app = {
     await DB.abrir();
     await this.cargarConfig();
     this.escucharConexion();
+    this._h24Montar(document);
     this.inicializarCheckboxes();
-    this.poblarRosterBomberos();
     this.poblarSelectVehiculos();
     this.inicializarFirmas();
     this.configurarFoto();
@@ -1776,9 +1781,7 @@ const app = {
     const visibles = this._reportesVisiblesHome(reportes);
     lista.innerHTML = visibles.map(r => {
       const tipos = (r.clasificacion || []).slice(0, 2).join(', ') || 'Sin clasificar';
-      const fecha = new Date(r.fechaCreacion).toLocaleString('es-CO', {
-        day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'
-      });
+      const fecha = new Date(r.fechaCreacion).toLocaleDateString('es-CO', { day: '2-digit', month: 'short' }) + ', ' + this._fechaHora24(r.fechaCreacion).slice(-5);
       // v6.44 (I5): consecutivo y clasificación llegan del servidor (listarMisReportes) —
       // el consecutivo lo arma el backend con un prefijo que MANDA EL CLIENTE. Nada
       // que venga de otra persona va crudo a innerHTML.
@@ -2241,6 +2244,7 @@ const app = {
     // Pre-llenar comandante con datos del usuario
     if (this.usuario && this.usuario.nombreCompleto) {
       document.getElementById('f_comandante_nombre').value = this.usuario.nombreCompleto;
+      this._firmaDe = this._normFuerte(this.usuario.nombreCompleto);
       document.getElementById('f_comandante_grado').value = this.usuario.grado || '';
       document.getElementById('f_comandante_cc').value = this.usuario.cedula || '';
       document.getElementById('f_comandante_estacion').value = NOMBRE_ESTACION;
@@ -2268,6 +2272,8 @@ const app = {
     this.limpiarFirma('firmaAfectado');
     this.limpiarFirma('firmaComandante');
     document.getElementById('tablaRecursos').innerHTML = '';
+    this._nuevas = {}; this._nombresPrevios = new Set();
+    this._firmaDe = '';
     this._sinFicha = {};
     document.getElementById('tablaVictimas').innerHTML = '';
     this._pintarVictimas();
@@ -2717,7 +2723,7 @@ const app = {
             ${altitude !== null && altitude !== undefined ? `<div class="gps-fila"><span class="gps-etiq">⛰️ Altitud:</span><span class="gps-val">${altitude.toFixed(1)} msnm</span></div>` : ''}
             ${speedKmh !== null && speedKmh !== undefined ? `<div class="gps-fila"><span class="gps-etiq">💨 Velocidad:</span><span class="gps-val">${speedKmh.toFixed(1)} km/h</span></div>` : ''}
             ${headingTxt ? `<div class="gps-fila"><span class="gps-etiq">🧭 Orientación:</span><span class="gps-val">${headingTxt}</span></div>` : '<div class="gps-fila"><span class="gps-etiq"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="m15 9-2 4-4 2 2-4z"/></svg> Orientación:</span><button onclick="app.activarBrujula()" style="background:rgba(255,255,255,0.2);color:white;border:none;padding:3px 8px;border-radius:3px;font-size:10px;cursor:pointer;">Activar brújula</button></div>'}
-            <div class="gps-fila"><span class="gps-etiq">🕒 Capturado:</span><span class="gps-val">${new Date().toLocaleString('es-CO')}</span></div>
+            <div class="gps-fila"><span class="gps-etiq">🕒 Capturado:</span><span class="gps-val">${this._fechaHora24(new Date())}</span></div>
           `;
         }
 
@@ -3126,7 +3132,7 @@ const app = {
       <div class="campo" data-caja-resp hidden>
         <label data-rotulo>Responsable / Maquinista</label>
         <div class="nombre-con-ci">
-          <input type="text" data-campo="responsable" list="rosterBomberos" placeholder="Escriba y elija el nombre" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
+          <input type="text" data-campo="responsable" autocomplete="off" placeholder="Escriba y elija el nombre" oninput="app._alEscribirNombre(this)" onchange="app._revisarNombre(this)" onblur="app._alSalirNombre(this, event)">
           <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
         </div>
       </div>
@@ -3216,7 +3222,7 @@ const app = {
     const item = document.createElement('div');
     item.className = 'item-personal';
     item.innerHTML = `
-      <input type="text" list="rosterBomberos" placeholder="Escriba y elija el nombre" value="${app._esc(String(nombre || ''))}" oninput="app.recalcularPersonal()" onchange="app._revisarNombre(this)">
+      <input type="text" autocomplete="off" placeholder="Escriba y elija el nombre" value="${app._esc(String(nombre || ''))}" oninput="app._alEscribirNombre(this)" onchange="app._revisarNombre(this)" onblur="app._alSalirNombre(this, event)">
       <button type="button" class="btn-ci" title="Marcar como Comandante de Incidente (quien dirigió en el lugar)" onclick="app.marcarComandante(this)"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
       <button type="button" class="quitar-personal" onclick="this.parentElement.remove(); app.recalcularPersonal();"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
     `;
@@ -3246,7 +3252,6 @@ const app = {
       const cache = await DB.obtenerConfig('roster_personal');
       if (Array.isArray(cache) && cache.length) {
         this._rosterVivo = cache;
-        this.poblarRosterBomberos();
       }
     } catch (e) { /* sin caché: seguimos con la semilla */ }
 
@@ -3268,18 +3273,9 @@ const app = {
       if (!nombres.length) return;
       this._rosterVivo = nombres;
       await DB.guardarConfig('roster_personal', nombres);
-      this.poblarRosterBomberos();
     } catch (e) {
       /* silencioso: sin señal se sigue usando la caché o la semilla */
     }
-  },
-
-  poblarRosterBomberos() {
-    const dl = document.getElementById('rosterBomberos');
-    if (!dl) return;
-    const lista = this._rosterVigente();
-    dl.innerHTML = lista
-      .map(n => `<option value="${app._esc(n)}"></option>`).join('');
   },
 
   /* v6.10: llena el <select> de "Nueva Actividad <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="m9 5 7 7-7 7"/></svg> Recursos / Vehículos" desde
@@ -3369,33 +3365,245 @@ const app = {
     }).filter(x => x.vale).sort((a, b) => b.puntos - a.puntos).slice(0, 3).map(x => x.nombre);
   },
 
-  /* Al salir de un campo de personal: si cruza con la base queda escrito igual que allá; si no,
-     ofrece los nombres parecidos ahí mismo. */
+  /* ═══ Una persona por casilla ═══ */
+  /* Qué hay escrito en una casilla de personal. No cambia nada: solo lo reconoce.
+     estado: 'una' (es ese nombre de la base), 'varias', 'dudoso' (se parece a alguien), 'ninguna' o 'vacio'. */
+  _analizarNombre(texto) {
+    const base = this._rosterVigente(), norm = this._normFuerte(texto);
+    if (!norm || !base.length) return { estado: 'vacio', personas: [] };
+    const clave = s => this._normFuerte(s).replace(/[^A-Z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+    const gente = base.map(n => ({ n, p: clave(n) })), propias = new Set(gente.flatMap(g => g.p));
+    const exacta = p => (gente.find(g => g.p.join(' ') === p.join(' ')) || {}).n || '';
+    const una = n => ({ estado: 'una', personas: [{ nombre: n, texto: n, sug: [n] }] });
+    const directo = this._nombreDeBase(texto) || exacta(clave(texto));
+    if (directo) return una(directo);
+    // "Bro", "Capitán", "(foto)"… no son parte del nombre, salvo que alguien de la base se llame así.
+    const trato = p => !propias.has(p) && (/^\d+$/.test(p) || /^(BROS?|BOMB|BOMBER[OA]S?|CAPITAN|CAP|CT|TENIENTE|TTE|TE|ST|SUBTENIENTE|SARGENTO|SGTO|SG|CABO|CBO|ASPIRANTE|ASP|MAQUINISTA|MAQ|COMANDANTE|CDTE|UNIDAD(ES)?|SRA?|DON|DONA|DRA?|FOTOS?)$/.test(p));
+    const trozos = [[]];
+    norm.replace(/[,;/+&|]|\s-\s|\bE(?=\s+H?I)|(^|\s)Y(?=\s)/g, m => m.trim() === 'Y' && propias.has('Y') ? m : ' , ').replace(/[^A-Z0-9 ,]/g, ' ').split(/\s+/).forEach(p => {
+      if (!p) return;
+      if (p === ',' || trato(p)) { if (trozos[trozos.length - 1].length) trozos.push([]); } else trozos[trozos.length - 1].push(p);
+    });
+    const persona = p => { const n = exacta(p), t = p.join(' '); return { nombre: n, texto: n || t, sug: n ? [n] : this._sugerirNombres(t) }; };
+    let personas = trozos.filter(t => t.length).map(persona), seguro = true;
+    if (personas.length > 1) {   // un pedazo suelto que no se parece a nadie no es otra persona
+      const valen = personas.filter(x => x.nombre || x.sug.length || x.texto.includes(' '));
+      if (valen.length < 2) personas = [persona(trozos.flat())]; else personas = valen;
+    }
+    if (personas.length === 1 && !personas[0].nombre) {
+      const seguidas = this._partirSeguidos(trozos.flat(), gente);
+      if (seguidas.length > 1) { personas = seguidas.map(persona); seguro = false; }
+    }
+    if (!personas.length) return { estado: 'ninguna', personas: [], limpio: '' };
+    if (personas.length > 1) {
+      personas = personas.filter((x, i) => !x.nombre || personas.findIndex(y => y.nombre === x.nombre) === i);
+      if (personas.length > 1) return { estado: 'varias', personas, seguro };
+    }
+    if (personas[0].nombre) return una(personas[0].nombre);
+    return { estado: personas[0].sug.length ? 'dudoso' : 'ninguna', personas, limpio: personas[0].texto };
+  },
+
+  /* "JEFERSON RANGEL ARIEL CARDENAS" → dos grupos. Solo cuenta un grupo que empiece por un nombre y traiga un apellido
+     de la misma persona de la base; si sobra algo que no es de nadie, no se parte. */
+  _partirSeguidos(palabras, gente) {
+    const grupos = [];
+    for (let i = 0; i < palabras.length;) {
+      let largo = 0;
+      gente.forEach(g => {
+        const ini = g.p.indexOf(palabras[i]); if (ini < 0 || ini > 1) return;
+        const quedan = g.p.slice(); let n = 0, apellido = false;
+        while (i + n < palabras.length) { const k = quedan.indexOf(palabras[i + n]); if (k < 0) break; if (k >= Math.min(2, g.p.length - 1)) apellido = true; quedan[k] = ''; n++; }
+        if (n > 1 && apellido && n > largo) largo = n;
+      });
+      if (!largo) return [];
+      grupos.push(palabras.slice(i, i + largo)); i += largo;
+    }
+    return grupos;
+  },
+
+  _casillasNombre() { return [...document.querySelectorAll('#tablaRecursos [data-campo="responsable"], #tablaRecursos [data-personal] input')]; },
+  _casillaFirma() { return document.getElementById('f_comandante_nombre'); },
+  _baseBajada() { return Array.isArray(this._rosterVivo) && this._rosterVivo.length > 0; },
+
+  /* Sirve tal como está: es de la base, es una persona nueva con cédula, o ya venía en un reporte recibido. */
+  _nombreAceptado(texto) {
+    const k = this._normFuerte(texto);
+    return !!(this._nombreDeBase(texto) || (this._nuevas || {})[k] || (this._nombresPrevios && this._nombresPrevios.has(k)));
+  },
+
+  /* true = se puede seguir. Lleva a la primera casilla con un nombre que no es de la base. Nunca frena si el teléfono
+     todavía no ha bajado la base, ni si la revisión misma falla. */
+  _exigirNombres(paso) {
+    try {
+      if (!this._baseBajada()) return true;
+      const firma = this._casillaFirma(), casillas = (paso === 'firma' ? [] : this._casillasNombre()).concat(paso === 'equipo' || !firma ? [] : firma);
+      const malas = () => casillas.filter(i => i.value.trim() && !this._nombreAceptado(i.value));
+      malas().forEach(i => this._revisarNombre(i));   // lo que se arregla solo, se arregla
+      const quedan = malas();
+      if (!quedan.length) return true;
+      const va = quedan[0] === firma ? 'firma' : 'equipo';
+      if (this._pasosActivo && this._paso !== va) this._pasosIr(va);
+      const a = this._analizarNombre(quedan[0].value);
+      try { quedan[0].scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      this.toast(a.estado === 'varias' ? (va === 'firma' ? 'Firma una sola persona. Elija quién llena el reporte.' : 'En cada casilla va una sola persona. Toque Separarlas.')
+        : quedan.length > 1 ? 'Hay ' + quedan.length + ' nombres que no están en la base. Corríjalos para seguir.' : '"' + quedan[0].value.trim() + '" no está en la base. Elija el nombre para seguir.', 'error');
+      return false;
+    } catch (e) { return true; }
+  },
+
+  /* Lista de la base mientras se escribe. Sale del teléfono: funciona sin señal. */
+  _alEscribirNombre(input) {
+    this.recalcularPersonal();
+    const caja = input.closest('.item-personal') || input.closest('.campo');
+    const aviso = caja.querySelector('.nombre-aviso'); if (aviso) aviso.remove();
+    input.classList.remove('nombre-ok', 'nombre-duda');
+    let lista = caja.querySelector('.nombre-lista');
+    const q = this._normFuerte(input.value).split(/[^A-Z0-9]+/).filter(Boolean), exacto = this._nombreDeBase(input.value);
+    const hay = q.join('').length < 2 || exacto ? [] : this._rosterVigente().filter(n => {
+      const p = this._normFuerte(n).split(/[^A-Z0-9]+/);
+      return q.every(a => { const k = p.findIndex(b => b.startsWith(a)); if (k >= 0) p.splice(k, 1); return k >= 0; });
+    }).slice(0, 6);
+    if (!hay.length) { if (lista) lista.remove(); return; }
+    if (!lista) { lista = document.createElement('div'); lista.className = 'nombre-lista'; caja.appendChild(lista); }
+    // mousedown sin efecto: si la casilla perdiera el foco antes del toque, la pantalla se movería y se tocaría otra cosa.
+    lista.innerHTML = hay.map(n => '<button type="button" data-nombre="' + this._esc(n) + '" onmousedown="event.preventDefault()" onclick="app._elegirNombre(this)">' + this._esc(n) + '</button>').join('');
+  },
+
+  _alSalirNombre(input, ev) {
+    const caja = input.closest('.item-personal') || input.closest('.campo'), lista = caja && caja.querySelector('.nombre-lista');
+    if (lista && !(ev && ev.relatedTarget && lista.contains(ev.relatedTarget))) lista.remove();
+  },
+
+  /* Al salir de un campo de personal: si es alguien de la base queda escrito igual que allá; si no, dice qué hacer ahí mismo. */
   _revisarNombre(input) {
     const caja = input.closest('.item-personal') || input.closest('.campo');
-    const viejo = caja.querySelector('.nombre-aviso');
-    if (viejo) viejo.remove();
+    caja.querySelectorAll('.nombre-aviso, .nombre-lista').forEach(x => x.remove());
     input.classList.remove('nombre-ok', 'nombre-duda');
     if (!input.value.trim() || !this._rosterVigente().length) return;
-    const exacto = this._nombreDeBase(input.value);
-    if (exacto) { input.value = exacto; input.classList.add('nombre-ok'); this.recalcularPersonal(); return; }
-    input.classList.add('nombre-duda');
-    const sug = this._sugerirNombres(input.value);
+    const a = this._analizarNombre(input.value), nueva = (this._nuevas || {})[this._normFuerte(input.value)];
+    const firma = input.id === 'f_comandante_nombre';
+    if (a.estado === 'una') {
+      if (firma && this._normFuerte(input.value) === this._firmaDe) this._firmaDe = this._normFuerte(a.personas[0].nombre);   // misma persona, mejor escrita
+      input.value = a.personas[0].nombre; input.classList.add('nombre-ok'); this.recalcularPersonal(); return; }
     const aviso = document.createElement('div');
     aviso.className = 'nombre-aviso';
     aviso.setAttribute('role', 'status');
-    aviso.innerHTML = '<p>' + (sug.length ? 'Ese nombre no está en la base. ¿Es alguno de estos?' : 'Ese nombre no está en la base. Revise cómo está escrito.') + '</p>'
-      + sug.map(n => '<button type="button" data-nombre="' + this._esc(n) + '" onclick="app._elegirNombre(this)">' + this._esc(n) + '</button>').join('')
-      + '<small>Si es de otra institución, déjelo así.</small>';
+    if (nueva) {
+      input.classList.add('nombre-ok'); aviso.classList.add('es-nueva');
+      aviso.innerHTML = '<small>Persona nueva, con cédula ' + this._esc(nueva.cedula) + '. Un administrador la aprueba después.</small>';
+      caja.appendChild(aviso); return;
+    }
+    input.classList.add('nombre-duda');
+    const boton = (n, txt, f, clase) => '<button type="button"' + (clase ? ' class="' + clase + '"' : '') + ' data-nombre="' + this._esc(n) + '" onclick="app.' + f + '(this)">' + this._esc(txt) + '</button>';
+    const noEsta = boton('', 'No está en la lista: es una persona nueva', '_personaNueva', 'nombre-otra');
+    if (a.estado === 'varias' && firma) {
+      aviso.innerHTML = '<p>Firma una sola persona. ¿Quién llena el reporte?</p>' + a.personas.map(p => boton(this._nombreProbable(p), this._nombreProbable(p), '_elegirNombre')).join('');
+    } else if (a.estado === 'varias') {
+      aviso.innerHTML = '<p>Aquí hay ' + a.personas.length + ' personas y en cada casilla va una sola.</p><ul>'
+        + a.personas.map(p => '<li>' + this._esc(this._nombreProbable(p)) + '</li>').join('') + '</ul>'
+        + boton('', 'Separarlas', '_separarNombres') + (a.seguro ? '' : noEsta);
+    } else {
+      const sug = a.personas.length ? a.personas[0].sug : [];
+      aviso.innerHTML = '<p>' + (sug.length ? 'Ese nombre no está en la base. ¿Es alguno de estos?' : 'Ese nombre no está en la base. Revise cómo está escrito.') + '</p>'
+        + sug.map(n => boton(n, n, '_elegirNombre')).join('') + noEsta
+        + (firma ? '' : '<small>Si es de otra institución, quítelo de aquí y anótelo en «¿Quién más apoyó?».</small>');
+    }
     caja.appendChild(aviso);
   },
+
+  /* Con un solo parecido se propone ese; con más, se deja lo escrito y la unidad elige. */
+  _nombreProbable(p) { return p.nombre || (p.sug.length === 1 ? p.sug[0] : p.texto); },
 
   _elegirNombre(btn) {
     const caja = btn.closest('.item-personal') || btn.closest('.campo');
     const input = caja.querySelector('input');
     input.value = btn.dataset.nombre;
     this._revisarNombre(input);
+    if (input === this._casillaFirma()) this._firmaCambio();
+    this.recalcularPersonal();
     this._programarAutoguardado();
+  },
+
+  /* La primera persona queda en la casilla y las demás pasan a casillas nuevas del mismo vehículo. */
+  _separarNombres(btn) {
+    const caja = btn.closest('.item-personal') || btn.closest('.campo'), input = caja.querySelector('input'), fila = caja.closest('.fila');
+    const todos = this._analizarNombre(input.value).personas.map(p => this._nombreProbable(p));
+    const ya = new Set(this._casillasNombre().filter(i => i !== input).map(i => this._normFuerte(i.value)).filter(Boolean));
+    const van = todos.filter(n => !ya.has(this._normFuerte(n)));
+    // Si a quien dirigió lo tenían escrito también en otra casilla, la estrella se va con esa persona.
+    const estrella = input.parentElement.querySelector('.btn-ci');
+    if (estrella && estrella.classList.contains('activo') && van[0] !== todos[0]) { estrella.classList.remove('activo'); this._marcarComandantePorNombre(todos[0]); }
+    input.value = van[0] || '';
+    this._revisarNombre(input);
+    van.slice(1).forEach(n => this.agregarBomberoConNombre(fila, n));
+    if (!van.length && caja.classList.contains('item-personal')) caja.remove();
+    this.recalcularPersonal();
+    this._programarAutoguardado();
+    this.toast('Listo: una persona en cada casilla', 'exito');
+  },
+
+  /* Alguien que todavía no está en la base: nombre completo y cédula. El reporte sale y un administrador aprueba después. */
+  async _personaNueva(btn) {
+    const input = (btn.closest('.item-personal') || btn.closest('.campo')).querySelector('input');
+    const escrito = input.value, a = this._analizarNombre(escrito);
+    let nombre = a.limpio || escrito.trim(), cedula = '', error = '';
+    while (true) {
+      const listo = this._confirmarAsync('<b>Persona nueva</b><p class="nueva-ayuda">Escriba el nombre completo y la cédula. Un administrador la aprueba después; el reporte sale igual.</p>'
+        + '<label class="nueva-campo">Nombre completo<input type="text" id="_pnNombre" autocomplete="off" value="' + this._esc(nombre) + '"></label>'
+        + '<label class="nueva-campo">Cédula<input type="text" id="_pnCedula" inputmode="numeric" autocomplete="off" value="' + this._esc(cedula) + '"></label>'
+        + (error ? '<p class="nueva-error" role="alert">' + this._esc(error) + '</p>' : ''), 'Guardar', 'Cancelar');
+      const cN = document.getElementById('_pnNombre'), cC = document.getElementById('_pnCedula');
+      setTimeout(() => { try { (nombre.includes(' ') ? cC : cN).focus(); } catch (e) {} }, 60);
+      if (!(await listo) || !input.isConnected || input.value !== escrito) return;
+      nombre = cN.value.toUpperCase().replace(/\s+/g, ' ').trim(); cedula = cC.value.replace(/[.\s-]/g, '');
+      const b = this._analizarNombre(nombre);
+      if (b.estado === 'una') { nombre = b.personas[0].nombre; break; }   // sí estaba: queda el de la base
+      error = b.estado === 'varias' && b.seguro ? 'Escriba una sola persona.' : nombre.split(' ').length < 2 ? 'Escriba el nombre y el apellido.'
+        : !/^\d{5,11}$/.test(cedula) ? 'La cédula debe tener entre 5 y 11 números.' : '';
+      if (!error) { this._nuevas = Object.assign({}, this._nuevas, { [this._normFuerte(nombre)]: { nombre, cedula } }); break; }
+    }
+    input.value = nombre;
+    this._revisarNombre(input);
+    if (input === this._casillaFirma()) this._firmaCambio();
+    this.recalcularPersonal();
+    this._programarAutoguardado();
+  },
+
+  /* Si firma otra persona, el grado y la cédula de la anterior no pueden quedarse. Los de la propia cuenta sí se conocen. */
+  _firmaCambio() {
+    const k = this._normFuerte(this._casillaFirma().value), u = this.usuario || {};
+    if (k === this._firmaDe) return;
+    this._firmaDe = k;
+    const mia = k && k === this._normFuerte(u.nombreCompleto || ''), nueva = (this._nuevas || {})[k];
+    document.getElementById('f_comandante_grado').value = mia ? u.grado || '' : '';
+    document.getElementById('f_comandante_cc').value = mia ? u.cedula || '' : nueva ? nueva.cedula : '';
+  },
+
+  /* Reporte creado cuando ya firmaba quien lo llena. */
+  _firmaLlena(r) { return new Date(r.fechaCreacion || 0) >= new Date(FIRMA_LLENA_DESDE); },
+
+  /* Todo reporte nuevo con gente dice quién dirigió. */
+  _faltaEstrella(r) {
+    return !r.consecutivo && !String(r.comandanteIncidente || '').trim() && (r.recursos || []).some(x => String(x.responsable || '').trim() || (x.personal || []).some(n => String(n || '').trim()));
+  },
+
+  /* Personas nuevas que de verdad quedaron en el reporte. */
+  _personasNuevasDelForm() {
+    const van = new Set(this._casillasNombre().concat(this._casillaFirma() || []).map(i => this._normFuerte(i.value)));
+    return Object.keys(this._nuevas || {}).filter(k => van.has(k) && !this._nombreDeBase(this._nuevas[k].nombre)).map(k => this._nuevas[k]);
+  },
+
+  /* Maquinista de una actividad: alguien de la base o ya puesto en el personal de esa actividad. null = no se acepta. */
+  _nombreParaActividad(escrito, gente, cedula) {
+    if (!escrito) return '';
+    const a = this._analizarNombre(escrito), n = this._normFuerte(escrito);
+    if (a.estado === 'una') return a.personas[0].nombre;
+    const puesto = (gente || []).find(x => this._normFuerte(x.nombre) === n);
+    if (puesto) return puesto.nombre;
+    if (a.estado === 'varias' && a.seguro) { this.toast('Escriba una sola persona como maquinista', 'error'); return null; }
+    if (cedula || !this._baseBajada()) return escrito;
+    this.toast('"' + escrito + '" no está en la base. Elija el nombre de la lista' + (a.personas.length && a.personas[0].sug.length ? ': ¿' + a.personas[0].sug[0] + '?' : ' o agréguelo primero al personal.'), 'error');
+    return null;
   },
 
   // v5.63 (BUG anti-tontos): revisa los nombres del personal del reporte contra
@@ -3405,7 +3613,7 @@ const app = {
     // v5.98: valida contra la lista VIGENTE (hoja → caché → semilla). Antes
     // usaba la lista congelada del código: alertaba "nombre desconocido" con
     // personal real recién agregado y dejaba pasar en silencio a los retirados.
-    const conocidos = new Set(this._rosterVigente().map(n => this._normFuerte(n)));
+    const conocidos = new Set(this._rosterVigente().map(n => this._normFuerte(n)).concat(Object.keys(this._nuevas || {})));
     const desconocidos = [];
     const revisar = (n) => {
       const norm = this._normFuerte(n);
@@ -3488,6 +3696,7 @@ const app = {
     const yaActivo = btn.classList.contains('activo');
     document.querySelectorAll('#tablaRecursos .btn-ci.activo').forEach(b => b.classList.remove('activo'));
     if (!yaActivo) btn.classList.add('activo');
+    document.getElementById('tablaRecursos').classList.remove('cbvi-campo-error');
     this.recalcularPersonal();
   },
 
@@ -3502,10 +3711,11 @@ const app = {
   // Al editar: marca la estrella de la persona cuyo nombre coincide con el CI guardado
   _marcarComandantePorNombre(nombre) {
     if (!nombre) return;
-    const norm = this._normNombre(nombre);
+    const deBase = this._analizarNombre(nombre);   // la casilla pudo quedar con el nombre de la base
+    const norm = this._normNombre(nombre), norm2 = deBase.estado === 'una' ? this._normNombre(deBase.personas[0].nombre) : norm;
     document.querySelectorAll('#tablaRecursos .btn-ci').forEach(b => {
       const inp = b.parentElement.querySelector('input');
-      if (inp && this._normNombre(inp.value) === norm) b.classList.add('activo');
+      if (inp && [norm, norm2].includes(this._normNombre(inp.value))) b.classList.add('activo');
     });
   },
 
@@ -3668,6 +3878,7 @@ const app = {
     r.fotos = this.fotosTemp.filter(f => f);
 
     r.recursos = this.leerRecursos();
+    r.personasNuevas = this._personasNuevasDelForm();
 
     // Comandante de incidente + observaciones de mando + total automatico
     r.comandanteIncidente = this._nombreComandanteMarcado();
@@ -3823,6 +4034,10 @@ const app = {
     });
 
     document.getElementById('tablaRecursos').innerHTML = '';
+    this._nuevas = {};
+    (r.personasNuevas || []).forEach(p => { if (p && p.nombre) this._nuevas[this._normFuerte(p.nombre)] = { nombre: p.nombre, cedula: p.cedula }; });
+    // Lo que ya venía en un reporte recibido no frena la corrección de otra cosa.
+    this._nombresPrevios = new Set(!r.consecutivo ? [] : [r.comandanteNombre].concat((r.recursos || []).flatMap(x => [x.responsable].concat(x.personal || []))).map(n => this._normFuerte(n)).filter(Boolean));
     (r.recursos || []).forEach(rec => this.agregarRecurso(rec));
     {
       this._marcarComandantePorNombre(r.comandanteIncidente);
@@ -3871,6 +4086,7 @@ const app = {
     document.getElementById('f_recomendaciones').value = r.recomendaciones || '';
 
     document.getElementById('f_comandante_nombre').value = r.comandanteNombre || '';
+    this._firmaDe = this._normFuerte(r.comandanteNombre || '');
     document.getElementById('f_comandante_grado').value = r.comandanteGrado || '';
     document.getElementById('f_comandante_cc').value = r.comandanteCC || '';
     document.getElementById('f_comandante_estacion').value = r.comandanteEstacion || NOMBRE_ESTACION;
@@ -4073,7 +4289,8 @@ const app = {
     if (id === 'donde' && !r.direccion.trim()) f.push(['f_direccion', 'la dirección']);
     if (id === 'donde' && !r.barrio.trim()) f.push(['f_barrio', 'el barrio, vereda o comunidad']);
     if (id === 'relato' && !r.narrativa.trim()) f.push(['f_narrativa', 'la narrativa inicial']);
-    if (id === 'firma' && !r.comandanteNombre.trim()) f.push(['f_comandante_nombre', 'el nombre del comandante']);
+    if (id === 'firma' && !r.comandanteNombre.trim()) f.push(['f_comandante_nombre', 'el nombre de quien llena el reporte']);
+    if (id === 'equipo' && this._faltaEstrella(r)) f.push(['tablaRecursos', 'marcar con ⭐ a quien dirigió en el lugar']);
     if (id === 'victimas' && !this._pasoTieneDatos('victimas', r)) f.push(['tablaVictimas', 'anotar a la persona y marcar cómo está. Si no hubo víctimas, vuelva atrás y marque No']);
     else if (id === 'victimas' && r.victimas.some(v => !String(v.tipo || '').trim())) f.push(['tablaVictimas', 'marcar cómo está la persona']);
     if (id === 'aplica') PREGUNTAS_FORM.filter(p => !this._pasosResp[p.k]).forEach(p => f.push(['preg_' + p.k, 'responder: ' + p.q]));
@@ -4085,11 +4302,13 @@ const app = {
     const id = this._paso;
     let destino = '';
     await this._conBloqueo(btn, 'Siguiente', async () => {
+      if ((id === 'equipo' || id === 'firma') && !this._exigirNombres(id)) return;
+      if (id === 'cuando' && !this._h24Bien(document.getElementById('pantallaForm'))) return;
       const r = this.leerFormulario();
       const faltan = this._pasosFaltantes(id, r);
       if (faltan.length) {
         faltan.forEach(x => this._marcarCampoFalta(x[0]));
-        try { document.getElementById(faltan[0][0]).scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+        try { this._campoVisible(faltan[0][0]).scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
         this.toast(id === 'aplica' ? 'Responda Sí o No en las preguntas marcadas' : 'Falta ' + faltan[0][1], 'error');
         return;
       }
@@ -4291,7 +4510,7 @@ const app = {
 
     if (resp.orgs === 'si' && !datos('orgs')) choque('orgs', 'Respondió que hubo apoyo, pero no agregó ninguna entidad.');
     if ((r.organizaciones || []).some(blanca)) choque('orgs', 'Hay una entidad en blanco: complétela o quítela.');
-    if (!(r.firmas && r.firmas.comandante)) dato('firma', 'Sin firma del comandante.');
+    if (!(r.firmas && r.firmas.comandante)) dato('firma', 'Sin la firma de quien llena el reporte.');
     return h;
   },
 
@@ -4512,10 +4731,11 @@ const app = {
     if (this._enviandoReporte) return;
     // "Siguiente" y "Enviar" ocupan el mismo lugar: el segundo toque de un doble toque no puede enviar.
     if (this._pasosActivo && Date.now() - (this._pasoDesde || 0) < 600) return;
-    const r = this.leerFormulario();
+    if (!this._h24Bien(document.getElementById('pantallaForm'))) return;
+    let r = this.leerFormulario();
     // Un reporte ya numerado puede ser anterior a que el barrio fuera obligatorio: no se le exige al editar.
-    const sinBarrio = !r.barrio.trim() && !r.consecutivo;
-    if (!r.narrativa || !r.direccion || !r.comandanteNombre || !r.fechaLlamada || sinBarrio) {
+    const sinBarrio = !r.barrio.trim() && !r.consecutivo, sinEstrella = this._faltaEstrella(r);
+    if (!r.narrativa || !r.direccion || !r.comandanteNombre || !r.fechaLlamada || sinBarrio || sinEstrella) {
       // v6.38: en vez de un aviso genérico, se MARCA y SACUDE cada campo que falta
       // y la app te LLEVA al primero (antes había que buscarlo en un formulario largo).
       const faltantes = [
@@ -4523,11 +4743,12 @@ const app = {
         ['f_direccion', !r.direccion, 'la dirección'],
         ['f_barrio', sinBarrio, 'el barrio, vereda o comunidad'],
         ['f_narrativa', !r.narrativa, 'la narrativa inicial'],
-        ['f_comandante_nombre', !r.comandanteNombre, 'el comandante en el lugar']
+        ['tablaRecursos', sinEstrella, 'marcar con ⭐ a quien dirigió en el lugar'],
+        ['f_comandante_nombre', !r.comandanteNombre, 'el nombre de quien llena el reporte']
       ].filter(x => x[1]);
       if (this._pasosActivo) this._pasosIr(this._pasoDeCampo(faltantes[0][0]));
       faltantes.forEach(x => this._marcarCampoFalta(x[0]));
-      const primero = document.getElementById(faltantes[0][0]);
+      const primero = this._campoVisible(faltantes[0][0]);
       if (primero) {
         try { primero.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
         setTimeout(() => { try { primero.focus(); } catch (e) {} }, 300);
@@ -4535,19 +4756,10 @@ const app = {
       this.toast('Falta ' + faltantes[0][2] + (faltantes.length > 1 ? ' (y ' + (faltantes.length - 1) + ' más marcados en rojo)' : ''), 'error');
       return;
     }
+    // Una persona por casilla y todas de la base (o nuevas, con su cédula).
+    if (!this._exigirNombres()) return;
+    r = this.leerFormulario();   // por si algún nombre se arregló solo
     if (!this._pasosActivo) {   // por pasos, estos avisos ya salieron en cada paso y en la revisión
-      // v5.63 (BUG anti-tontos): nombres que no están en la base → confirmar
-      try {
-        const desconocidos = this._nombresDesconocidosEnForm();
-        if (desconocidos.length) {
-          const seguir = await this._confirmarAsync(
-            '⚠️ <b>Estos nombres NO están en la base de bomberos:</b><br><br>'
-            + desconocidos.map(n => '• ' + n).join('<br>')
-            + '<br><br>Revisa que estén bien escritos (usa el autocompletado). Nombres mal escritos duplican datos en Operatividad.',
-            'Enviar así', 'Corregir');
-          if (!seguir) return;
-        }
-      } catch(eV) { /* validación nunca debe romper el envío */ }
       // v6.75: horas en desorden → confirmar antes de enviar
       try { if (!(await this._confirmarOrdenDeHoras(r))) return; } catch (eH) { /* nunca rompe el envío */ }
       // v6.77: fuego en vegetación mal clasificado o sin área → confirmar antes de enviar
@@ -4755,6 +4967,7 @@ const app = {
       reporte.estado = 'enviado';
       reporte.fechaEnviado = new Date().toISOString();
       delete reporte._actualizar; // bandera temporal, no debe persistir local
+      delete reporte.personasNuevas;   // el servidor ya las anotó
       const enTelefono = await DB.obtenerReporte(reporte.id);
       if (enTelefono && enTelefono.estado === 'pendiente' && enTelefono.fechaModificacion !== reporte.fechaModificacion) {
         // Mientras subía, la persona lo corrigió otra vez: lo de ahora sigue pendiente, ya con su número.
@@ -4998,7 +5211,7 @@ const app = {
         .filter(p => p.cambio)
         .slice(0, 20)
         .map(p => {
-          const fecha = new Date(p.fechaLlamada).toLocaleString('es-CO', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+          const fecha = this._fechaHora24(p.fechaLlamada, 'dia');
           return `
             <tr>
               <td style="padding:6px;font-size:12px;">${fecha}</td>
@@ -5272,7 +5485,7 @@ const app = {
         const correoCrudo = String(u.correo||'').toLowerCase().trim();
         const correo = app._esc(u.correo||'');
         const nombre = app._esc(u.nombre||'');
-        const visto = u.ultimoAcceso ? app._esc(new Date(u.ultimoAcceso).toLocaleString('es-CO', {day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})) : 'nunca entró';
+        const visto = u.ultimoAcceso ? app._esc(this._fechaHora24(u.ultimoAcceso)) : 'nunca entró';
         const bloqueada = !!u.bloqueado;
         let botones = '';
         if (u.esSuper) {
@@ -5498,6 +5711,81 @@ const app = {
      "desconocida" para el autocompletado y para el aviso anti-typos, sin que
      nadie se enterara. Ahora el backend la deja en una bandeja y vos decidís.
      Esta sección es secundaria: si falla la red, se oculta y no rompe el Panel. */
+  /* ═══ Panel → Personal → Nombres por corregir ═══ Se pide al abrir la tarjeta: revisa varias hojas. */
+  async cargarNombresPorCorregir(btn) {
+    const cont = document.getElementById('listaNombresPorCorregir');
+    if (!cont) return;
+    if (btn) return this._conBloqueo(btn, 'Buscando...', () => this.cargarNombresPorCorregir());
+    cont.innerHTML = this._skeleton(3, 'linea');
+    try {
+      const d = await this._pedir({ accion: 'listarNombresPorCorregir', adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' }, 60000);
+      if (!d.ok) { cont.innerHTML = '<p class="nom-nota">' + this._esc(d.error || 'No se pudo cargar') + '</p>'; return; }
+      this._baseNombres = d.base || [];
+      const lista = d.nombres || [];
+      cont.innerHTML = lista.length ? '<p class="nom-nota">' + (lista.length === 1 ? 'Hay 1 nombre que no es' : 'Hay ' + lista.length + ' nombres que no son') + ' de nadie de la base.</p>' + lista.slice(0, 60).map(x => this._filaNombre(x)).join('')
+        + (lista.length > 60 ? '<p class="nom-nota">Se muestran los 60 más repetidos. Al corregirlos y buscar de nuevo salen los demás.</p>' : '')
+        : '<p class="nom-nota">Todos los nombres de reportes y actividades son de la base.</p>';
+    } catch (e) {
+      cont.innerHTML = '<p class="nom-nota">No se pudo cargar. Revise la señal y toque Buscar.</p>';
+    }
+  },
+
+  _filaNombre(x) {
+    const cuantos = [[x.reportes, 'reporte'], [x.actividades, 'actividad']].filter(c => c[0]).map(c => c[0] + ' ' + c[1] + (c[0] === 1 ? '' : c[1] === 'reporte' ? 's' : 'es')).join(' y ');
+    // Se propone solo cuando hay un único candidato; con más, la casilla queda en blanco para que alguien decida.
+    const a = this._analizarNombre(x.texto), prop = x.seguro ? [x.seguro] : a.personas.map(p => { const n = this._nombreProbable(p); return this._baseNombres.includes(n) ? n : ''; });
+    return '<div class="nom-fila" data-texto="' + this._esc(x.texto) + '"><b>' + this._esc(x.texto) + '</b><small>En ' + cuantos + ((x.ejemplos || []).length ? ': ' + this._esc(x.ejemplos.join(', ')) + (x.reportes > x.ejemplos.length ? '…' : '') : '') + '</small>'
+      + '<div class="nom-quien">' + (prop.length ? prop : ['']).map((p, i) => this._selectNombre(p, i)).join('') + '</div>'
+      + '<button type="button" class="nom-mas" onclick="app._otraPersonaNombre(this)">+ Otra persona</button>'
+      + '<div class="nom-botones"><button type="button" class="nom-si" onclick="app.corregirNombre(this)">Corregir</button><button type="button" class="nom-no" onclick="app.dejarNombreAsi(this)">Dejar así</button></div></div>';
+  },
+
+  _selectNombre(elegido, i) {
+    return '<select aria-label="Persona ' + (i + 1) + ' de la base"><option value="">¿Quién es?</option>' + this._baseNombres.map(n => '<option' + (n === elegido ? ' selected' : '') + '>' + this._esc(n) + '</option>').join('') + '</select>';
+  },
+
+  _otraPersonaNombre(btn) {
+    const q = btn.closest('.nom-fila').querySelector('.nom-quien');
+    if (q.children.length < 8) q.insertAdjacentHTML('beforeend', this._selectNombre('', q.children.length));
+  },
+
+  async corregirNombre(btn) {
+    const fila = btn.closest('.nom-fila'), texto = fila.dataset.texto;
+    const nombres = [...new Set([...fila.querySelectorAll('select')].map(s => s.value).filter(Boolean))];
+    if (!nombres.length) { this.toast('Elija quién es', 'error'); return; }
+    const faltan = [...fila.querySelectorAll('select')].filter(s => !s.value).length;
+    await this._conBloqueo(btn, 'Corrigiendo...', async () => {
+      const seguir = await this._confirmarAsync('Donde dice <b>' + this._esc(texto) + '</b> va a quedar:<br><br>' + nombres.map(n => '• <b>' + this._esc(n) + '</b>').join('<br>')
+        + (faltan ? '<br><br>Dejó ' + (faltan === 1 ? 'una casilla' : faltan + ' casillas') + ' sin elegir: a esa persona no se le va a contar.' : '')
+        + '<br><br>Se cambia en ' + this._esc(fila.querySelector('small').textContent.replace(/^En /, '').replace(/:.*$/, '')) + '. Los reportes ya impresos dirán «Versión anterior» al leer su código QR.', 'Corregir', 'Cancelar');
+      if (!seguir) return;
+      try {
+        const d = await this._pedir({ accion: 'corregirNombre', texto, nombres, adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' }, 180000);
+        if (!d.ok) { this.toast(d.error || 'No se pudo corregir', 'error'); return; }
+        this._quitarFilaNombre(fila);
+        this.toast(d.avisoResumen ? 'Nombre corregido, pero el resumen no se pudo recalcular' : 'Nombre corregido', d.avisoResumen ? 'error' : 'exito');
+      } catch (e) { this.toast('No hubo respuesta. Toque Buscar para ver si quedó corregido.', 'error'); }
+    });
+  },
+
+  async dejarNombreAsi(btn) {
+    const fila = btn.closest('.nom-fila'), texto = fila.dataset.texto;
+    await this._conBloqueo(btn, 'Guardando...', async () => {
+      if (!(await this._confirmarAsync('<b>' + this._esc(texto) + '</b> se queda como está y no vuelve a salir en esta lista. Úselo con quien ya no está en el cuerpo o es de otra institución.', 'Dejar así', 'Cancelar'))) return;
+      try {
+        const d = await this._pedir({ accion: 'corregirNombre', texto, dejar: true, adminEmail: this.usuario.email, adminPassword: this._adminPwdSession || '' }, 60000);
+        if (!d.ok) { this.toast(d.error || 'No se pudo guardar', 'error'); return; }
+        this._quitarFilaNombre(fila);
+      } catch (e) { this.toast('No hubo respuesta. Intente otra vez.', 'error'); }
+    });
+  },
+
+  _quitarFilaNombre(fila) {
+    const cont = fila.parentElement; fila.remove();
+    const n = cont.querySelectorAll('.nom-fila').length, nota = cont.querySelector('.nom-nota');
+    if (nota) nota.textContent = n ? (n === 1 ? 'Falta 1 nombre.' : 'Faltan ' + n + ' nombres.') : 'No queda ninguno en esta lista.';
+  },
+
   async cargarPersonalPendiente() {
     const wrap = document.getElementById('pendientesRosterWrap');
     const cont = document.getElementById('listaPendientesRoster');
@@ -5531,7 +5819,8 @@ const app = {
            saliendo en Operatividad, marcada como "no cruza con la base"). Si el
            nombre estaba mal escrito o la persona no debía estar, hay que ir a la
            actividad y corregirla: este botón te lleva directo. */
-        const verAct = p.idActividad ? `<button data-act="${app._esc(p.idActividad)}" onclick="app.verDetalleActividad(this.dataset.act)" style="width:100%;margin-top:6px;padding:7px;background:#fff;color:#92400e;border:1px solid #f59e0b;border-radius:6px;font-weight:600;cursor:pointer;font-size:12px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="5" y="4" width="14" height="18" rx="2"/><path d="M9 4V2h6v2M8 10h8M8 14h8M8 18h5"/></svg> Ver la actividad donde apareció</button>` : '';
+        const deReporte = p.idActividad && !/^ACT-/i.test(p.idActividad);
+        const verAct = deReporte ? `<div style="font-size:12px;color:#92400e;margin-top:6px;">Salió en el reporte ${app._esc(p.idActividad)}</div>` : p.idActividad ? `<button data-act="${app._esc(p.idActividad)}" onclick="app.verDetalleActividad(this.dataset.act)" style="width:100%;margin-top:6px;padding:7px;background:#fff;color:#92400e;border:1px solid #f59e0b;border-radius:6px;font-weight:600;cursor:pointer;font-size:12px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="5" y="4" width="14" height="18" rx="2"/><path d="M9 4V2h6v2M8 10h8M8 14h8M8 18h5"/></svg> Ver la actividad donde apareció</button>` : '';
         return `
           <div style="background:#fff;border:1px solid #fcd34d;border-radius:8px;padding:10px;margin-bottom:8px;">
             <div style="font-weight:700;font-size:14px;color:#1f2937;">${nom}</div>
@@ -5708,7 +5997,7 @@ const app = {
       ['Dirección', a.direccion, b.direccion], ['Barrio', a.barrio, b.barrio],
       ['Relato', corto(a.narrativa), corto(b.narrativa), !!limpio(a.narrativa) && limpio(a.narrativa) === limpio(b.narrativa)],
       ['Qué encontraron', corto(a.condiciones), corto(b.condiciones)], ['Qué hicieron', corto(a.acciones), corto(b.acciones)],
-      ['Víctimas', victimas(a), victimas(b)], ['Afectado', a.afectadoNombre, b.afectadoNombre], ['Comandante', a.comandanteNombre, b.comandanteNombre]
+      ['Víctimas', victimas(a), victimas(b)], ['Afectado', a.afectadoNombre, b.afectadoNombre], ['Quien firmó', a.comandanteNombre, b.comandanteNombre]
     ].filter(f => f[1] || f[2]).map(f => ({ n: f[0], a: String(f[1] || ''), b: String(f[2] || ''), igual: f[3] !== undefined ? f[3] : !!limpio(f[1]) && limpio(f[1]) === limpio(f[2]) }));
     const igual = n => filas.some(f => f.n === n && f.igual);
     const comunes = da.tipos.filter(t => db.tipos.includes(t));
@@ -5864,7 +6153,7 @@ const app = {
   /* Pura. d = respuesta de estadoRespaldo. */
   _htmlRespaldo(d, ahora) {
     const horas = d.bien ? (ahora - d.bien) / 3600000 : Infinity, recien = !!d.programada && ahora - d.programada < 36 * 3600000, p = (t, mal) => '<p' + (mal ? ' class="mal"' : '') + '>' + this._esc(t) + '</p>';
-    const cuando = d.bien ? new Date(d.bien).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }).replace(/\.$/, '') : '';
+    const cuando = d.bien ? new Date(d.bien).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '';
     return p(!d.bien ? 'Todavía no hay ninguna copia.' : 'Última copia: ' + cuando + (horas > 48 ? '. Tiene más de 2 días.' : '.'), horas > 48)
       + (d.hojas ? p('Se comprobó contra la base: ' + d.hojas + ' hojas y ' + d.filas + ' filas.') : '')
       + p(d.automatica ? 'La copia automática de cada día está activa.' : recien ? 'La copia automática ya quedó programada. La primera se hace esta madrugada.'
@@ -5931,7 +6220,7 @@ const app = {
     return a;
   },
 
-  _revCuando(r) { const f = String(this._isoADatetimeLocal(r.fechaLlamada) || ''); return f ? this._fechaCorta(f) + ', ' + this._hora12(f.slice(11, 16)) : 'Sin fecha'; },
+  _revCuando(r) { const f = String(this._isoADatetimeLocal(r.fechaLlamada) || ''); return f ? this._fechaCorta(f) + ', ' + this._hora24(f.slice(11, 16)) : 'Sin fecha'; },
   renderizarListaAdmin(filtro = '') {
     const cont = document.getElementById('listaReportesAdmin');
     if (!cont || !this._reportesAdmin) return;
@@ -6101,7 +6390,7 @@ const app = {
     const fmt = (v) => (v === null || v === undefined || v === '') ? '<span style="color:#999;">—</span>' : app._esc(v);
     const fecha = (v) => {
       if (!v) return '—';
-      try { return new Date(v).toLocaleString('es-CO'); } catch (e) { return String(v); }
+      return this._fechaHora24(v) || app._esc(String(v));
     };
     const lista = (arr) => (arr && arr.length) ? arr.map(x => app._esc(x)).join(', ') : '—';
 
@@ -6252,11 +6541,12 @@ const app = {
         <div style="margin-top:6px;"><strong>Recomendaciones:</strong><br>${fmt(r.recomendaciones)}</div>
       `)}
 
-      ${card('👨‍🚒 Comandante', `
+      ${card(this._firmaLlena(r) ? '✍️ Quien llenó el reporte' : '👨‍🚒 Comandante', `
         ${fila('Nombre', r.comandanteNombre)}
         ${fila('Grado', r.comandanteGrado)}
         ${fila('CC', r.comandanteCC)}
         ${fila('Estación', r.comandanteEstacion)}
+        ${r.comandanteIncidente ? fila('Comandante de incidente', r.comandanteIncidente) : ''}
       `)}
 
       ${card('📱 Operador que reportó', `
@@ -6272,7 +6562,7 @@ const app = {
       ${card('✍️ Firmas', `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
           ${renderFirma(_srcFirmaAf, 'Firma del afectado')}
-          ${renderFirma(_srcFirmaCmd, 'Firma del comandante')}
+          ${renderFirma(_srcFirmaCmd, this._firmaLlena(r) ? 'Firma de quien llenó el reporte' : 'Firma del comandante')}
         </div>
       `)}
 
@@ -6530,6 +6820,7 @@ const app = {
     if (!this._modoEdicionAdmin) { this.toast('❌ No está en modo edición admin', 'error'); return; }
     const idOrig = this._reporteAdminOriginalId;
     if (!idOrig) { this.toast('❌ Falta ID del reporte', 'error'); return; }
+    if (!this._exigirNombres() || !this._h24Bien(document.getElementById('pantallaForm'))) return;
 
     let r;
     try {
@@ -6626,7 +6917,7 @@ const app = {
             adminPassword: this._adminPwdSession || '',
             idReporte: idOrig,
             cambios: cambios,
-            auxCompletos: true, fotosNuevas, firmasNuevas,
+            auxCompletos: true, fotosNuevas, firmasNuevas, personasNuevas: r.personasNuevas || [],
             recursos: r.recursos || [],
             victimas: r.victimas || [],
             organizaciones: r.organizaciones || []
@@ -7758,7 +8049,7 @@ const app = {
     if (!r) return;
     this.reporteActual = r;
     const cont = document.getElementById('detalleContenido');
-    const fecha = new Date(r.fechaCreacion).toLocaleString('es-CO');
+    const fecha = this._fechaHora24(r.fechaCreacion);
     const tipos = (r.clasificacion || []).join(', ') || '—';
     const fotosHTML = (r.fotos || []).map(f =>
       `<img src="${app._esc(f)}" style="width:100%; max-width:200px; border-radius: 8px; margin: 4px;">`
@@ -7793,8 +8084,9 @@ const app = {
       </div>
       ${r.fotos && r.fotos.length ? `<div class="config-card"><h3>Fotografías (${r.fotos.length})</h3>${fotosHTML}</div>` : ''}
       <div class="config-card">
-        <h3>Comandante</h3>
+        <h3>${this._firmaLlena(r) ? 'Quien llenó el reporte' : 'Comandante'}</h3>
         <p>${app._esc(r.comandanteNombre || '—')} ${r.comandanteGrado ? `(${app._esc(r.comandanteGrado)})` : ''}</p>
+        ${r.comandanteIncidente ? `<p><strong>Comandante de incidente:</strong> ${app._esc(r.comandanteIncidente)}</p>` : ''}
       </div>
     `;
 
@@ -8000,7 +8292,7 @@ const app = {
 
   _fechaHora(f) {
     const d = new Date(f);
-    return isNaN(d) ? '' : this._fechaCorta(this.fechaLocalISO(d)) + ', ' + this._hora12(this.fechaLocalISO(d).slice(11, 16));
+    return isNaN(d) ? '' : this._fechaCorta(this.fechaLocalISO(d)) + ', ' + this._hora24(this.fechaLocalISO(d).slice(11, 16));
   },
 
   async confirmarEliminar(btn) {
@@ -8144,6 +8436,7 @@ const app = {
   .doc-sinnov { font-size: 8pt; color: #566074; border-top: .8pt solid #16223f; padding: 4pt 0 5pt; margin: 0; }
   .doc-sinnov b { color: #16223f; }
   .doc-firmas { display: grid; grid-template-columns: 1fr 1fr; column-gap: 16pt; break-inside: avoid; page-break-inside: avoid; }
+  .doc-firmas.tres { grid-template-columns: 1fr 1fr 1fr; }
   .doc-firma .esp { height: 38pt; display: flex; align-items: flex-end; justify-content: center; }
   .doc-firma .esp img { max-height: 36pt; max-width: 100%; }
   .doc-firma .ln { border-top: .8pt solid #16223f; padding-top: 2.5pt; }
@@ -8201,7 +8494,7 @@ const app = {
     .doc-kv { grid-template-columns: minmax(0, 1fr); }
     .doc-linea { grid-template-columns: 1fr 1fr; row-gap: 8px; }
     .doc-s { grid-template-columns: minmax(0, 1fr); row-gap: 4px; }
-    .doc-firmas, .doc-fotos { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+    .doc-firmas, .doc-firmas.tres, .doc-fotos { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
     .doc-contenido table { display: block; overflow-x: auto; }
     .stats { grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
     .doc-foto { height: auto; } .doc-foto img { height: auto; }
@@ -8229,7 +8522,7 @@ const app = {
   _docEnvolver(o) {
     const I = this._docInst();
     const logo = app._esc(this._logoImpresion());
-    const generado = new Date().toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' });
+    const generado = this._fechaHora24(new Date(), 'corta');
     return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${app._esc(o.titulo)}</title><style>${this._docCss()}${o.css || ''}</style></head><body>
 <div class="doc-cinta" aria-hidden="true"></div>
 <div class="doc-pie"><span><b>${app._esc(o.numero || '')}</b>${o.huella ? ' · Huella <b>' + app._esc(o.huella) + '</b>' : ''} · ${app._esc(o.pie || 'Documento bajo Ley 1575 de 2012 y Ley 1581 de 2012.')}<br>${app._esc(I.credito)}</span><span>Generado<br>${app._esc(generado)}</span></div>
@@ -8253,11 +8546,7 @@ ${o.cuerpo}
 
   generarHTMLImpresion(r, verificacion) {
     const I = this._docInst();
-    const fecha = (s) => {
-      if (!s) return '';
-      const d = new Date(s);
-      return isNaN(d.getTime()) ? String(s) : d.toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' });
-    };
+    const fecha = (s) => !s ? '' : this._fechaHora24(s, 'corta') || String(s);
     const lista = (v) => Array.isArray(v) ? v : (v ? [v] : []);
     const marcados = (catalogo, valor) => {
       const arr = lista(valor).map(String);
@@ -8281,7 +8570,11 @@ ${o.cuerpo}
 
     const resumen = this.resumenPersonalDeReporte(r);
     const totalPersonal = (typeof r.totalPersonal === 'number' && r.totalPersonal > 0) ? r.totalPersonal : resumen.total;
-    const comandanteIncidente = r.comandanteIncidente || resumen.comandante || r.comandanteNombre || '';
+    const llena = this._firmaLlena(r);   // antes de v6.94 firmaba el comandante: esos papeles salen como siempre
+    const comandanteIncidente = r.comandanteIncidente || resumen.comandante || (llena ? '' : r.comandanteNombre) || '';
+    const mismo = llena && !!comandanteIncidente && this._normFuerte(comandanteIncidente) === this._normFuerte(r.comandanteNombre || '');
+    const cargoFirma = !llena ? 'Comandante del incidente' : mismo ? 'Llenó el reporte y fue comandante de incidente' : 'Llenó el reporte';
+    const otroComandante = llena && !!comandanteIncidente && !mismo;
 
     const firmaDe = (clave, claveUrl) => {
       const src = (r.firmas && r.firmas[clave]) || r[claveUrl] || '';
@@ -8348,8 +8641,9 @@ ${o.cuerpo}
 </div>
 ${conDatos.map(s => this._docSeccion(s[0], s[1], s[3] === 'kv' ? `<div class="doc-kv">${s[2]}</div>` : s[2], s[4])).join('')}
 ${sinDatos.length ? `<p class="doc-sinnov"><b>Sin novedad registrada en:</b> ${app._esc(sinDatos.join(' · '))}.</p>` : ''}
-${this._docSeccion(13, 'Firmas', `<div class="doc-firmas">
-  <div class="doc-firma"><div class="esp">${firmaDe('comandante', 'firmaComandanteURL')}</div><div class="ln"><b>${r.comandanteNombre ? app._esc(r.comandanteNombre) : '—'}</b><span>Comandante del incidente${r.comandanteGrado ? ' · ' + app._esc(r.comandanteGrado) : ''}${r.comandanteCC ? ' · CC ' + app._esc(r.comandanteCC) : ''}${r.comandanteEstacion ? ' · ' + app._esc(r.comandanteEstacion) : ''}</span></div></div>
+${this._docSeccion(13, 'Firmas', `<div class="doc-firmas${otroComandante ? ' tres' : ''}">
+  <div class="doc-firma"><div class="esp">${firmaDe('comandante', 'firmaComandanteURL')}</div><div class="ln"><b>${r.comandanteNombre ? app._esc(r.comandanteNombre) : '—'}</b><span>${cargoFirma}${r.comandanteGrado ? ' · ' + app._esc(r.comandanteGrado) : ''}${r.comandanteCC ? ' · CC ' + app._esc(r.comandanteCC) : ''}${r.comandanteEstacion ? ' · ' + app._esc(r.comandanteEstacion) : ''}</span></div></div>
+  ${otroComandante ? `<div class="doc-firma"><div class="esp"></div><div class="ln"><b>${app._esc(comandanteIncidente)}</b><span>Comandante de incidente</span></div></div>` : ''}
   <div class="doc-firma"><div class="esp">${firmaDe('afectado', 'firmaAfectadoURL')}</div><div class="ln"><b>${r.afectadoNombre ? app._esc(r.afectadoNombre) : '—'}</b><span>Afectado / propietario</span></div></div>
 </div>${r.operador ? `<p class="doc-cierre">Registrado en la app por: ${app._esc(r.operador)}${r.operadorGrado ? ' (' + app._esc(r.operadorGrado) + ')' : ''}${r.operadorTel ? ' · Tel. ' + app._esc(r.operadorTel) : ''}</p>` : ''}${bloqueAutentica}`)}
 ${anexo}`;
@@ -8741,7 +9035,7 @@ ${anexo}`;
       'Guardar así', 'Corregir');
     if (seguir) return true;
     malas.forEach(m => this._marcarCampoFalta(m.id));
-    const primero = document.getElementById(malas[0].id);
+    const primero = this._campoVisible(malas[0].id);
     if (primero) {
       try { primero.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
       setTimeout(() => { try { primero.focus(); } catch (e) {} }, 300);
@@ -9012,7 +9306,7 @@ ${anexo}`;
   /* v6.38: marca un campo obligatorio vacío (rojo + sacudida) y limpia la marca en
      cuanto el usuario empieza a escribir en él. */
   _marcarCampoFalta(id) {
-    const el = document.getElementById(id);
+    const el = this._campoVisible(id);
     if (!el) return;
     const sec = el.closest('.seccion-form'); if (sec && sec.classList.contains('colapsada')) sec.classList.remove('colapsada');
     el.classList.remove('cbvi-campo-error'); void el.offsetWidth; el.classList.add('cbvi-campo-error');
@@ -9184,8 +9478,121 @@ ${anexo}`;
     return isNaN(d) ? 0 : (d + 1440) % 1440;
   },
 
-  /* '14:05' → '2:05 p. m.'. En 12 horas se nota el cambio de mañana por tarde, el error que sumaba 12 horas de más. */
-  _hora12(h) { const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); return x ? (x[1] % 12 || 12) + ':' + x[2] + (x[1] < 12 ? '\u00a0a.\u00a0m.' : '\u00a0p.\u00a0m.') : ''; },
+  /* '9:05' → '09:05'. En toda la app la hora va en 24 horas. */
+  _hora24(h) { const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); return x ? x[1].padStart(2, '0') + ':' + x[2] : ''; },
+
+  /* '26/12/2026, 17:00'. forma: 'corta' = año de dos cifras; 'dia' = sin año. */
+  _fechaHora24(v, forma) {
+    const f = this._isoADatetimeLocal(v);
+    return f ? Number(f.slice(8, 10)) + '/' + f.slice(5, 7) + (forma === 'dia' ? '' : '/' + f.slice(forma === 'corta' ? 2 : 0, 4)) + ', ' + f.slice(11, 16) : '';
+  },
+
+  /* '17:00' → '5 de la tarde'. */
+  _horaEnPalabras(h) {
+    const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); if (!x) return '';
+    const n = +x[1], enPunto = x[2] === '00';
+    return (n % 12 || 12) + (enPunto ? '' : ':' + x[2])
+      + (!n && enPunto ? ' de la noche' : n < 6 ? ' de la madrugada' : n < 12 ? ' de la mañana' : n === 12 && enPunto ? ' del mediodía' : n < 19 ? ' de la tarde' : ' de la noche');
+  },
+
+  /* Lo escrito → 'HH:MM'. '' = vacío, null = esa hora no existe. */
+  _leerHora24(t) {
+    t = String(t || '').trim(); if (!t) return '';
+    const x = /^(\d{1,2})$/.exec(t) || /^(\d{1,2})[:.](\d{2})$/.exec(t) || /^(\d{1,2})(\d{2})$/.exec(t);
+    return !x || x[1] > 23 || (x[2] || 0) > 59 ? null : x[1].padStart(2, '0') + ':' + (x[2] || '00');
+  },
+
+  /* La casilla de hora del navegador sale en 12 o 24 horas según el teléfono. Se esconde y sigue guardando el valor
+     (mismo id y formato: borradores y envío no cambian); encima va una casilla propia, siempre de 24 horas. */
+  _h24Montar(raiz) {
+    raiz.querySelectorAll('input[type="time"], input[type="datetime-local"]').forEach(el => {
+      if (el.classList.contains('h24-dueno')) return;
+      const lab = el.closest('label') || (el.parentElement && el.parentElement.querySelector('label')), conFecha = el.type !== 'time';
+      const rotulo = this._esc((lab && lab.firstChild && lab.firstChild.textContent || 'Hora').trim());
+      const caja = document.createElement('span');
+      caja.className = 'h24';
+      caja.innerHTML = (conFecha ? '<input type="date" data-h24="fecha" aria-label="' + rotulo + ': fecha" oninput="app._h24Escribe(this)">' : '')
+        + '<input type="text" data-h24="hora" inputmode="numeric" maxlength="5" autocomplete="off" placeholder="--:--" aria-label="' + rotulo + ': hora de 24 horas" onfocus="this.select()" oninput="app._h24Escribe(this)" onblur="app._h24Sale(this)">'
+        + '<small class="h24-dice" aria-live="polite"></small>';
+      el.before(caja);
+      el.classList.add('h24-dueno');
+      // Cualquier parte de la app que ponga el valor (borrador, «hora de ahora», «2 h») se ve también en la casilla propia.
+      const nat = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      Object.defineProperty(el, 'value', { configurable: true, get() { return nat.get.call(this); }, set(v) { nat.set.call(this, v); app._h24Sincronizar(this); } });
+      el._h24Pon = v => nat.set.call(el, v);
+      this._h24Sincronizar(el);
+    });
+  },
+
+  _h24Sincronizar(dueno) {
+    const caja = dueno.previousElementSibling, v = dueno.value, f = caja.querySelector('[data-h24="fecha"]'), h = caja.querySelector('[data-h24="hora"]');
+    if (f) f.value = v.slice(0, 10);
+    h.value = f ? v.slice(11, 16) : v.slice(0, 5);
+    h.classList.remove('cbvi-campo-error');
+    this._h24Decir(caja, h.value);
+  },
+
+  _h24Decir(caja, h, error) {
+    const d = caja.querySelector('.h24-dice');
+    d.classList.toggle('mal', !!error);
+    d.textContent = error || this._horaEnPalabras(h) || 'Ejemplo: 1700 = 5 de la tarde';
+  },
+
+  _h24Escribe(el) {
+    const caja = el.closest('.h24'), dueno = caja.nextElementSibling, hora = caja.querySelector('[data-h24="hora"]'), fecha = caja.querySelector('[data-h24="fecha"]');
+    const t = hora.value.trim(), completa = /^\d{4}$|^\d{1,2}[:.]\d{2}$/.test(t), h = this._leerHora24(t);
+    if (completa && h && el === hora) hora.value = h;
+    if (fecha && el === hora) {
+      if (!t && dueno.id !== 'f_fecha_llamada' && fecha.value) { caja.dataset.fecha = fecha.value; fecha.value = ''; }   // borró la hora: el campo queda vacío
+      else if (h && !fecha.value) fecha.value = caja.dataset.fecha || this._h24FechaProbable(dueno.id);
+    }
+    this._h24Decir(caja, h || '', (completa || t.length > 4) && !h ? 'Esa hora no existe. Va de 00:00 a 23:59.' : '');
+    this._h24Guardar(dueno, completa && h ? h : '', fecha);
+  },
+
+  /* Al salir se completa lo que quedó corto: 9 → 09:00, 930 → 09:30. */
+  _h24Sale(el) {
+    const caja = el.closest('.h24'), fecha = caja.querySelector('[data-h24="fecha"]'), h = this._leerHora24(el.value);
+    if (h) el.value = h;
+    this._h24Decir(caja, h || '', h === null ? 'Esa hora no existe. Va de 00:00 a 23:59.' : !h && fecha && fecha.value ? 'Falta la hora.' : '');
+    this._h24Guardar(caja.nextElementSibling, h || '', fecha);
+  },
+
+  _h24Guardar(dueno, h, fecha) {
+    const v = !h ? '' : !fecha ? h : fecha.value ? fecha.value + 'T' + h : '';
+    if (v === dueno.value) return;
+    dueno._h24Pon(v);
+    dueno.dispatchEvent(new Event('input', { bubbles: true }));
+  },
+
+  /* La del paso anterior que ya tenga fecha; si no hay, hoy. */
+  _h24FechaProbable(id) {
+    const orden = ['f_fecha_llamada', 'f_fecha_salida', 'f_fecha_llegada', 'f_fecha_cierre'], i = orden.indexOf(id);
+    const antes = orden.slice(0, Math.max(i, 0)).map(x => ((document.getElementById(x) || {}).value || '').slice(0, 10)).filter(Boolean).pop();
+    return antes || this.fechaLocalISO(new Date()).slice(0, 10);
+  },
+
+  /* Antes de seguir o guardar: una hora a medio escribir se completa y una que no existe se señala, no se pierde callada. */
+  _h24Bien(raiz) {
+    try {
+      const horas = [...raiz.querySelectorAll('.h24 [data-h24="hora"]')];
+      horas.forEach(h => { if (h.value.trim()) this._h24Sale(h); });
+      const malas = horas.filter(h => { const c = h.closest('.h24'), f = c.querySelector('[data-h24="fecha"]'); return !c.nextElementSibling.value && (h.value.trim() || (f && f.value)); });
+      if (!malas.length) return true;
+      const dueno = malas[0].closest('.h24').nextElementSibling;
+      if (this._pasosActivo && dueno.id.indexOf('f_fecha_') === 0 && this._paso !== 'cuando') this._pasosIr('cuando');
+      malas.forEach(h => { this._h24Sale(h); h.classList.add('cbvi-campo-error'); h.addEventListener('input', () => h.classList.remove('cbvi-campo-error'), { once: true }); });
+      malas[0].scrollIntoView({ block: 'center' });
+      this.toast(!malas[0].value.trim() ? 'Hay una fecha sin su hora. Póngala o borre la fecha.' : this._leerHora24(malas[0].value) ? 'Hay una hora sin su fecha.' : 'La hora ' + malas[0].value.trim() + ' no existe. Va de 00:00 a 23:59.', 'error');
+      return false;
+    } catch (e) { return true; }
+  },
+
+  /* El que se ve: el campo escondido no se puede enfocar ni mostrar. */
+  _campoVisible(id) {
+    const el = document.getElementById(id);
+    return el && el.classList && el.classList.contains('h24-dueno') ? el.previousElementSibling.querySelector('[data-h24="hora"]') : el;
+  },
 
   _masMinutos(h, min) {
     const x = /^(\d{1,2}):(\d{2})/.exec(h || ''); if (!x) return '';
@@ -9198,7 +9605,7 @@ ${anexo}`;
 
   _punto(t) { return /\.$/.test(t) ? t : t + '.'; },
 
-  _rangoHoras(hi, hf) { return !hi ? 'Sin hora de inicio' : !hf ? 'Desde las ' + this._hora12(hi) + ', sin hora de fin' : 'De ' + this._hora12(hi) + ' a ' + this._hora12(hf) + (hf < hi ? ' del día siguiente' : ''); },
+  _rangoHoras(hi, hf) { return !hi ? 'Sin hora de inicio' : !hf ? 'Desde las ' + this._hora24(hi) + ', sin hora de fin' : 'De ' + this._hora24(hi) + ' a ' + this._hora24(hf) + (this._hora24(hf) < this._hora24(hi) ? ' del día siguiente' : ''); },
 
   _fechaCorta(iso) {
     const d = new Date(String(iso || '').slice(0, 10) + 'T12:00:00');
@@ -9230,15 +9637,15 @@ ${anexo}`;
     if (m !== this._actMin) { this._actMin = m; this._renderPersonalActividad(); }
   },
 
-  /* Tantas horas casi siempre son un a. m. por p. m.: se ofrece la corrección de un toque y, si sí fueron, se pide el motivo. */
+  /* Tantas horas casi siempre son un turno mal puesto (12 h de más): se ofrece la corrección de un toque y, si sí fueron, se pide el motivo. */
   _actPintarLargas(hi, hf, m, tipo) {
     const caja = document.getElementById('actLargas'), larga = this._duraMucho(tipo, m), si = larga && this._actHoras.de === hi + hf;
     const clave = larga ? [hi, hf, si].join() : '';
     if (!caja || caja.dataset.clave === clave) return;   // no se repinta mientras escribe el motivo
     caja.dataset.clave = clave; caja.hidden = !larga;
     const dur = this._textoDuracion(m);
-    caja.innerHTML = !larga ? '' : '<p><b>¿Fueron ' + dur + '?</b> Es mucho tiempo. Revise si puso mañana en vez de tarde.</p>'
-      + (m > 720 ? '<button type="button" class="btn-linea" data-fin="' + this._masMinutos(hf, 720) + '" onclick="app._actTermino(this.dataset.fin)">Terminó a las ' + this._hora12(this._masMinutos(hf, 720)) + ' (' + this._textoDuracion(m - 720) + ')</button>' : '')
+    caja.innerHTML = !larga ? '' : '<p><b>¿Fueron ' + dur + '?</b> Es mucho tiempo. Revise las horas: las 5 de la tarde son las 17:00.</p>'
+      + (m > 720 ? '<button type="button" class="btn-linea" data-fin="' + this._masMinutos(hf, 720) + '" onclick="app._actTermino(this.dataset.fin)">Terminó a las ' + this._hora24(this._masMinutos(hf, 720)) + ' (' + this._textoDuracion(m - 720) + ')</button>' : '')
       + '<button type="button" class="btn-linea" aria-pressed="' + si + '" onclick="app._actSiFueron()">Sí, fueron ' + dur + '</button>'
       + (si ? '<label for="actHorasMotivo">¿Por qué tantas horas? *</label><input type="text" id="actHorasMotivo" maxlength="200" placeholder="Ej: apoyo toda la noche en el puerto" value="' + this._esc(this._actHoras.motivo) + '" oninput="app._actHoras.motivo=this.value"><p style="margin:8px 0 0">Un administrador las revisa antes de sumarlas.</p>' : '');
   },
@@ -9253,7 +9660,7 @@ ${anexo}`;
 
   _actDuro(horas) {
     const hi = document.getElementById('actHoraInicio');
-    if (!hi.value) { this.toast('Ponga primero la hora de inicio', 'error'); hi.focus(); return; }
+    if (!hi.value) { this.toast('Ponga primero la hora de inicio', 'error'); this._campoVisible('actHoraInicio').focus(); return; }
     this._actTermino(this._masMinutos(hi.value, horas * 60));
   },
 
@@ -9373,7 +9780,7 @@ ${anexo}`;
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
           <select onchange="app._setAtencionCampo(${i},'tipo',this.value)" style="padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px;"><option value="">Tipo de atención...</option>${ops}</select>
-          <input type="time" value="${app._esc(a.hora||'')}" onchange="app._setAtencionCampo(${i},'hora',this.value)" style="padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px;">
+          <input type="time" value="${app._esc(a.hora||'')}" oninput="app._setAtencionCampo(${i},'hora',this.value)" style="padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px;">
           <input type="text" value="${app._esc(a.paciente||'')}" placeholder="Nombre del paciente" oninput="app._setAtencionCampo(${i},'paciente',this.value)" style="padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px;">
           <input type="text" value="${app._esc(a.documento||'')}" placeholder="Documento (opcional)" oninput="app._setAtencionCampo(${i},'documento',this.value)" style="padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px;">
         </div>
@@ -9381,6 +9788,7 @@ ${anexo}`;
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">${fotos}${btnFoto}</div>
       </div>`;
     }).join('');
+    this._h24Montar(cont);
   },
 
   _buscarTimer: null,
@@ -9450,7 +9858,9 @@ ${anexo}`;
     const v = id => (document.getElementById(id).value || '').trim();
     const nombre = v('actNuevoNombre').toUpperCase().replace(/\s+/g, ' '), cedula = v('actNuevoCedula').replace(/[.\s-]/g, '');
     if (!nombre || !cedula) { this.toast('Nombre y cédula son obligatorios', 'error'); return false; }
-    if (/^\d+$/.test(cedula) && (cedula.length < 5 || cedula.length > 11)) { this.toast('Revise la cédula: debe tener entre 5 y 11 números', 'error'); return false; }
+    if (nombre.split(' ').length < 2) { this.toast('Escriba el nombre y el apellido', 'error'); return false; }
+    { const n = this._analizarNombre(nombre); if (n.estado === 'varias' && n.seguro) { this.toast('Agregue una sola persona a la vez', 'error'); return false; } }
+    if (cedula.replace(/\D/g, '').length < 5 || cedula.length > 15 || (/^\d+$/.test(cedula) && cedula.length > 11)) { this.toast('Revise la cédula: debe tener entre 5 y 11 números', 'error'); return false; }
     const limpiar = () => { ['actNuevoNombre', 'actNuevoCedula', 'actNuevoTel'].forEach(id => { document.getElementById(id).value = ''; }); document.getElementById('actFormNuevo').style.display = 'none'; };
     const nueva = { nombre, cedula, rango: v('actNuevoRango') || 'BOMBERO', telefono: v('actNuevoTel'), email: '', esNuevo: true };
     if (this._actPersonal.some(x => this._mismaPersona(x, nueva))) { limpiar(); this.toast(nombre + ' ya está en la lista', 'error'); return true; }
@@ -9547,11 +9957,12 @@ ${anexo}`;
     const tipo = (elTipo && elTipo.value || '').trim();
     if (!tipo) { this.toast('Elige el tipo de vehículo', 'error'); return; }
     const codigo = (elCod && elCod.value || '').trim();
-    const escrito = (elResp && elResp.value || '').toUpperCase().trim(), responsable = this._nombreDeBase(escrito) || escrito;
     // La cédula sale del autocompletado (data-ced). Si el nombre se escribió a
     // mano queda vacía, igual que antes: es un dato mejor cuando está, nunca un
     // requisito (un maquinista de apoyo puede no estar en la base).
     const responsableCedula = (elResp && elResp.dataset && elResp.dataset.ced || '').trim();
+    const responsable = this._nombreParaActividad((elResp && elResp.value || '').toUpperCase().trim(), this._actPersonal, responsableCedula);
+    if (responsable === null) return;
     // Mismo vehículo dos veces en la misma actividad no aporta y ensucia el
     // conteo. Se compara por tipo+código: la misma máquina puede ir con otra
     // placa/código sólo si de verdad es otra unidad.
@@ -9625,11 +10036,12 @@ ${anexo}`;
     if (this._guardandoActividad) return;
     this._guardandoActividad = true;
     try { await this._conBloqueo(btn, 'Guardando actividad...', async () => {
+      if (!this._h24Bien(document.getElementById('actHoraInicio').closest('.pantalla'))) return;
       const v = id => (document.getElementById(id).value || '').trim();
       const falta = [['actTipo', 'el tipo'], ['actDescripcion', 'la descripción'], ['actFecha', 'la fecha'], ['actHoraInicio', 'la hora de inicio']].filter(x => !v(x[0]));
       if (falta.length) {
         falta.forEach(x => this._marcarCampoFalta(x[0]));
-        document.getElementById(falta[0][0]).scrollIntoView({ block: 'center' });
+        this._campoVisible(falta[0][0]).scrollIntoView({ block: 'center' });
         this.toast('Falta ' + falta.map(x => x[1]).join(', '), 'error');
         return;
       }
@@ -9772,7 +10184,7 @@ ${anexo}`;
         : a.nota ? 'Quien la registró dice: “' + e(a.nota) + '”' : 'Es mucho tiempo. Mire si pusieron mañana en vez de tarde.';
       return '<div class="act-item hr-item" data-id="' + e(a.id) + '"><b>' + e(a.tipo) + (a.descripcion ? ': ' + e(a.descripcion) : '') + '</b><span>' + e(this._fechaCorta(a.fecha)) + '. ' + e(this._rangoHoras(a.horaInicio, a.horaFin)) + (min ? ' (<strong>' + this._enHoras(min / 60) + '</strong>)' : '') + '.</span><span>'
         + a.personas + (a.personas === 1 ? ' persona' : ' personas') + (a.registradoPor ? ', registró ' + e(a.registradoPor) : '') + '.</span><span>' + porque + '</span>'
-        + (menos ? boton('Terminó a las ' + this._hora12(menos) + ' (' + this._textoDuracion(min - 720) + ')', 'data-fin="' + menos + '" onclick="app._decidirHoras(this,\'corregir\')"') : '')
+        + (menos ? boton('Terminó a las ' + this._hora24(menos) + ' (' + this._textoDuracion(min - 720) + ')', 'data-fin="' + menos + '" onclick="app._decidirHoras(this,\'corregir\')"') : '')
         + boton(a.motivo === 'cero' ? 'Dejarla sin horas' : 'Están bien: ' + this._textoDuracion(min), 'onclick="app._decidirHoras(this,\'bien\')"')
         + boton('Poner otras horas', 'onclick="app._decidirHoras(this,\'otras\')"')
         + (a.motivo === 'cruce' ? boton('Cambiar el tiempo de cada persona', 'onclick="app.editarActividad(this.parentNode.dataset.id)"') : '') + '</div>';
@@ -9816,7 +10228,8 @@ ${anexo}`;
         + '<label>Hora de inicio<input type="time" value="' + app._esc(a.horaInicio || '') + '"></label><label>Hora de fin<input type="time" value="' + app._esc(a.horaFin || '') + '"></label><p class="act-cuenta" role="status"></p>'
         + '<label data-motivo hidden>¿Por qué tantas horas? *<input type="text" maxlength="200"></label><button type="button" class="btn-linea lleno" data-ok>Guardar horas</button><button type="button" class="btn-linea" data-no>Cancelar</button></div>';
       document.body.appendChild(modal);
-      const q = s => modal.querySelector(s), [hi, hf] = modal.querySelectorAll('[type=time]'), caja = q('[data-motivo]'), motivo = q('[type=text]');
+      this._h24Montar(modal);
+      const q = s => modal.querySelector(s), [hi, hf] = modal.querySelectorAll('[type=time]'), caja = q('[data-motivo]'), motivo = q('[data-motivo] input');
       const pintar = () => { const m = this._minutosActividad(hi.value, hf.value); q('[role=status]').textContent = m ? 'Dura ' + this._textoDuracion(m) + '. ' + this._punto(this._rangoHoras(hi.value, hf.value)) : 'Ponga la hora de inicio y la de fin.'; q('[data-ok]').disabled = !m; caja.hidden = !conMotivo || !this._duraMucho(a.tipo, m); };
       const fin = r => { this._cerrarModalJS(modal); listo(r); };
       hi.oninput = hf.oninput = pintar; pintar();
@@ -9910,7 +10323,7 @@ ${anexo}`;
       cuerpo: `<h2 class="sec">${app._esc(a.tipo)} <span style="font-size:10pt;font-weight:700;">· ${a.modalidad === 'Paga' ? 'PAGA (contratada)' : 'VOLUNTARIA'}</span></h2>
       <p><strong>Descripción:</strong> ${app._esc(a.descripcion)}</p>
       <table><tr><th>Fecha</th><th>Lugar</th><th>Hora inicio</th><th>Hora fin</th><th>Duración</th></tr>
-      <tr><td>${app._esc(String(a.fecha||'').substring(0,10))}</td><td>${app._esc(a.lugar||'-')}</td><td>${this._hora12(a.horaInicio)||'-'}</td><td>${this._hora12(a.horaFin)||'-'}</td><td>${Number(a.duracion) > 0 ? this._enHoras(a.duracion) : '-'}</td></tr></table>
+      <tr><td>${app._esc(String(a.fecha||'').substring(0,10))}</td><td>${app._esc(a.lugar||'-')}</td><td>${this._hora24(a.horaInicio)||'-'}</td><td>${this._hora24(a.horaFin)||'-'}</td><td>${Number(a.duracion) > 0 ? this._enHoras(a.duracion) : '-'}</td></tr></table>
       ${a.novedades ? `<p><strong>Novedades:</strong> ${app._esc(a.novedades)}</p>` : ''}
 
       <h2 class="sec">Personal asistente (${a.personal.length})</h2>
@@ -10322,7 +10735,6 @@ ${anexo}`;
       if (!this._rosterVigente().includes(nombre)) {
         if (!Array.isArray(this._rosterVivo)) this._rosterVivo = this._rosterVigente().slice();
         this._rosterVivo.push(nombre);
-        this.poblarRosterBomberos();
       }
       // Limpiar y ocultar el formulario
       ['asistNuevoNombre','asistNuevoCedula','asistNuevoTel','asistNuevoCorreo'].forEach(id => {
@@ -12380,9 +12792,11 @@ ${anexo}`;
       this._eaPintarDuracion();
       this._eaRenderRecursos();
 
+      this._h24Montar(modal);
       modal.querySelector('#_eaCancel').onclick = () => { app._cerrarModalJS(modal); this._eaLimpiar(); };
       modal.querySelector('#_eaGuard').onclick = async () => {
         await this._conBloqueo(modal.querySelector('#_eaGuard'), 'Guardando...', async () => {
+        if (!this._h24Bien(modal)) return;
         const _pwdEA = await this._obtenerPwdAdmin('🔐 Contraseña admin');
         if (!_pwdEA) return;
         this.toast('⏳ Guardando cambios...','info');
@@ -12513,7 +12927,9 @@ ${anexo}`;
       String(r.tipo||'').toUpperCase() === tipo.toUpperCase() &&
       String(r.codigo||'').toUpperCase() === codigo.toUpperCase());
     if (yaEsta) { this.toast('Ese vehículo ya está en la lista','error'); return; }
-    this._eaRecursos.push({ tipo, codigo, responsable:resp, responsableCedula:ced });
+    const responsable = this._nombreParaActividad(resp, this._eaPersonal, ced);
+    if (responsable === null) return;
+    this._eaRecursos.push({ tipo, codigo, responsable, responsableCedula:ced });
     if (elT) elT.value='';
     if (elC) elC.value='';
     if (elR) { elR.value=''; elR.dataset.ced=''; }
@@ -13612,6 +14028,7 @@ ${anexo}`;
           + '<button type="button" class="edan-btn-agregar" data-edan-accion="csvCenso">Exportar censo a CSV</button>' : '');
     }
     cuerpo.innerHTML = h;
+    this._h24Montar(cuerpo);
     if (p === 2) this._edanPintarTotalesZonas();
     if (p === 8 && this._edanBuscado) this._edanFiltrarFamilias(this._edanBuscado);
     const ant = document.getElementById('edanBtnAnterior');
@@ -14193,7 +14610,7 @@ ${anexo}`;
       documento: 'Consolidado de evaluación de daños y análisis de necesidades — EDAN',
       rotulo: 'EDAN · versión ' + (e.rev || 0),
       numero: e.id || '',
-      intro: 'Formato basado en FR-1703-SMD-09 (UNGRD); las familias van en el RUFE. Generado ' + new Date().toLocaleString('es-CO'),
+      intro: 'Formato basado en FR-1703-SMD-09 (UNGRD); las familias van en el RUFE. Generado ' + this._fechaHora24(new Date()),
       pie: 'Documento de apoyo generado por la app. No reemplaza el visto bueno del CMGRD ni el reporte oficial a la UNGRD. Costos: estimación del evaluador.',
       css: ".doc-contenido section{break-inside:avoid}.doc-contenido h3{font-size:8.6pt;font-weight:600;margin:6pt 0 1pt}.kv{display:grid;grid-template-columns:1fr 1fr;column-gap:18pt}.kv div{border-bottom:.45pt solid #d9dde3;padding:3pt 0;overflow-wrap:anywhere}.kv b{display:block;font-size:7.3pt;font-weight:600;color:#566074}.op{display:inline-block;width:32%;font-size:8pt;margin:1px 0}.ne{color:#566074;font-style:italic}.firmas{display:grid;grid-template-columns:repeat(3,1fr);gap:18pt;margin-top:34pt;break-inside:avoid}.firmas div{border-top:.8pt solid #16223f;padding-top:4pt;font-size:8pt;text-align:center}.fotos{display:grid;grid-template-columns:repeat(3,1fr);gap:7pt}.fotos figure{margin:0;break-inside:avoid}.fotos img{width:100%;height:120pt;object-fit:cover;border:.6pt solid #9aa3ae;display:block}.fotos figcaption{font-size:7.2pt;color:#566074}@media print{.doc-contenido section{break-inside:auto}}",
       cuerpo: ''
