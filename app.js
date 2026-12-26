@@ -21,10 +21,12 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.95';
+const APP_VERSION = '6.97';
 // Reportes creados desde aquí: firma quien llena el reporte. Los anteriores conservan «Comandante del incidente». Misma fecha en Codigo.gs.
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial. Quien llena el reporte sigue firmando en el item 13.',
+  'v6.96: Al editar un reporte ya numerado, si un nombre de personal es de la base pero quedó mal escrito (con grado o sin apellido), la app pide corregirlo antes de guardar; antes lo dejaba pasar y salía repetido en Operatividad. Un retirado o alguien de otra institución, que no está en la base, sigue pasando sin trabar.',
   'v6.95: Los nombres de personal salen solo de la base, en reportes y en actividades: si alguien no aparece, elijalo de la lista o corrija como esta escrito. Las personas nuevas las registra un administrador en el Panel, pestana Personal.',
   'v6.94: Las horas van en formato militar en toda la app: 1700 son las 5 de la tarde. El reporte lo firma quien lo llena, y es obligatorio marcar con ⭐ a quien dirigió.',
   'v6.93: En cada casilla de personal va una sola persona y debe ser de la base: al escribir sale la lista, también sin señal. Los administradores tienen en el Panel, pestaña Personal, la tarjeta Nombres por corregir para arreglar los nombres viejos de una vez.',
@@ -607,7 +609,7 @@ const app = {
   usuario: null,  // {email, nombre, foto, grado, cedula, telefono}
 
   fotosTemp: [null, null, null, null, null, null],
-  firmas: { afectado: null, comandante: null },
+  firmas: { afectado: null, comandante: null, comandanteIncidente: null },
   modalCallback: null,
   fotoSlotActivo: null,
   modoUbicacion: 'auto',
@@ -2232,7 +2234,7 @@ const app = {
     };
 
     this.fotosTemp = [null, null, null, null, null, null];
-    this.firmas = { afectado: null, comandante: null };
+    this.firmas = { afectado: null, comandante: null, comandanteIncidente: null };
     this.modoUbicacion = 'auto';
     this._gpsEscribir = false;
     this._autoDir = {};
@@ -2272,6 +2274,7 @@ const app = {
     });
     this.limpiarFirma('firmaAfectado');
     this.limpiarFirma('firmaComandante');
+    this.limpiarFirma('firmaComandanteIncidente');
     document.getElementById('tablaRecursos').innerHTML = '';
     this._nuevas = {}; this._nombresPrevios = new Set();
     this._firmaDe = '';
@@ -3003,7 +3006,14 @@ const app = {
 
   // ==================== FIRMAS ====================
   inicializarFirmas() {
-    ['firmaAfectado', 'firmaComandante'].forEach(id => this.configurarCanvasFirma(id));
+    ['firmaAfectado', 'firmaComandante', 'firmaComandanteIncidente'].forEach(id => this.configurarCanvasFirma(id));
+  },
+
+  // Canvas de firma -> clave en this.firmas (afectado / comandante = quien llena / comandanteIncidente = la estrella).
+  _firmaTipo(canvasId) {
+    return canvasId === 'firmaAfectado' ? 'afectado'
+      : canvasId === 'firmaComandanteIncidente' ? 'comandanteIncidente'
+      : 'comandante';
   },
 
   configurarCanvasFirma(canvasId) {
@@ -3047,7 +3057,7 @@ const app = {
     };
     const fin = () => {
       if (dibujando && tieneFirma) {
-        const tipo = canvasId === 'firmaAfectado' ? 'afectado' : 'comandante';
+        const tipo = this._firmaTipo(canvasId);
         this.firmas[tipo] = canvas.toDataURL('image/png');
       }
       dibujando = false;
@@ -3066,7 +3076,7 @@ const app = {
     const canvas = document.getElementById(canvasId);
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const tipo = canvasId === 'firmaAfectado' ? 'afectado' : 'comandante';
+    const tipo = this._firmaTipo(canvasId);
     this.firmas[tipo] = null;
   },
 
@@ -3074,8 +3084,8 @@ const app = {
   // Se llama al cargar un borrador o al editar un reporte enviado.
   // Reintenta hasta 3 segundos por si el canvas no es visible aún.
   redibujarFirmasGuardadas() {
-    ['firmaAfectado', 'firmaComandante'].forEach(canvasId => {
-      const tipo = canvasId === 'firmaAfectado' ? 'afectado' : 'comandante';
+    ['firmaAfectado', 'firmaComandante', 'firmaComandanteIncidente'].forEach(canvasId => {
+      const tipo = this._firmaTipo(canvasId);
       const dataURL = this.firmas[tipo];
       if (!dataURL) return;
 
@@ -3429,7 +3439,16 @@ const app = {
   /* Sirve tal como está: es de la base, es una persona nueva con cédula, o ya venía en un reporte recibido. */
   _nombreAceptado(texto) {
     const k = this._normFuerte(texto);
-    return !!(this._nombreDeBase(texto) || (this._nuevas || {})[k] || (this._nombresPrevios && this._nombresPrevios.has(k)));
+    if (this._nombreDeBase(texto) || (this._nuevas || {})[k]) return true;
+    // Un nombre que ya venía en un reporte recibido/numerado se tolera SOLO si no se puede
+    // corregir: si la base dice sin dudas a quién corresponde (está mal escrito pero es de la
+    // casa), hay que arreglarlo antes de guardar. Un retirado o externo sin match sigue pasando.
+    if (this._nombresPrevios && this._nombresPrevios.has(k)) {
+      const a = this._analizarNombre(texto);
+      const arreglable = a.estado === 'una' || (a.estado === 'dudoso' && a.personas.length === 1 && a.personas[0].sug.length === 1);
+      return !arreglable;
+    }
+    return false;
   },
 
   /* true = se puede seguir. Lleva a la primera casilla con un nombre que no es de la base. Nunca frena si el teléfono
@@ -3663,6 +3682,24 @@ const app = {
     if (elTotal) elTotal.textContent = total;
     const elCmd = document.getElementById('comandanteIncidenteAuto');
     if (elCmd) elCmd.textContent = comandante || '— (sin asignar) · marque con ⭐';
+    this._toggleFirmaCI(comandante);
+  },
+
+  // Muestra el espacio de firma del Comandante de Incidente (la estrella) solo cuando hay uno marcado.
+  _toggleFirmaCI(nombre) {
+    const bloque = document.getElementById('bloqueFirmaCI');
+    if (!bloque) return;
+    const hay = !!(nombre && String(nombre).trim());
+    bloque.hidden = !hay;
+    if (hay) {
+      const et = document.getElementById('nombreFirmaCI');
+      if (et) et.textContent = nombre;
+    } else if (this.firmas) {
+      // Sin estrella no hay comandante de incidente: una firma guardada ya no corresponde a nadie.
+      this.firmas.comandanteIncidente = null;
+      const c = document.getElementById('firmaComandanteIncidente');
+      if (c) { const cx = c.getContext('2d'); cx.clearRect(0, 0, c.width, c.height); }
+    }
   },
 
   // Marca/desmarca a una persona como Comandante de Incidente (solo uno)
@@ -6417,6 +6454,7 @@ const app = {
     // cuando no hay base64 local (caso normal en admin: ve el reporte de otro bombero).
     const _srcFirmaAf  = firmas.afectado  || r.firmaAfectadoURL  || '';
     const _srcFirmaCmd = firmas.comandante || r.firmaComandanteURL || '';
+    const _srcFirmaCI  = firmas.comandanteIncidente || r.firmaComandanteIncidenteURL || '';
     const renderFirma = (url, etiqueta) => {
       if (!url) return `<div style="color:#999;font-style:italic;">${etiqueta}: —</div>`;
       // v5.49: URL de Drive → convertir a imagen directa (thumbnail) y embeber.
@@ -6537,6 +6575,7 @@ const app = {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
           ${renderFirma(_srcFirmaAf, 'Firma del afectado')}
           ${renderFirma(_srcFirmaCmd, this._firmaLlena(r) ? 'Firma de quien llenó el reporte' : 'Firma del comandante')}
+          ${_srcFirmaCI ? renderFirma(_srcFirmaCI, 'Firma del comandante de incidente') : ''}
         </div>
       `)}
 
@@ -6814,7 +6853,7 @@ const app = {
     const antes = this._adminMedios || { fotos: [], firmas: {} }, f = r.firmas || {};
     const fotosNuevas = (r.fotos || []).filter(x => /^data:/.test(x) && !antes.fotos.includes(x));
     const firmasNuevas = {};
-    ['afectado', 'comandante'].forEach(k => { if (/^data:/.test(f[k] || '') && f[k] !== antes.firmas[k]) firmasNuevas[k] = f[k]; });
+    ['afectado', 'comandante', 'comandanteIncidente'].forEach(k => { if (/^data:/.test(f[k] || '') && f[k] !== antes.firmas[k]) firmasNuevas[k] = f[k]; });
     const quitadas = antes.fotos.filter(x => !(r.fotos || []).includes(x)).length;
     if (quitadas && !(await this.confirmar('Fotos quitadas', (quitadas === 1 ? 'Quitó una foto' : 'Quitó ' + quitadas + ' fotos') + ' de la pantalla, pero en el reporte siguen guardadas: desde aquí no se borran. ¿Guardar los demás cambios?'))) return;
 
@@ -8617,7 +8656,7 @@ ${conDatos.map(s => this._docSeccion(s[0], s[1], s[3] === 'kv' ? `<div class="do
 ${sinDatos.length ? `<p class="doc-sinnov"><b>Sin novedad registrada en:</b> ${app._esc(sinDatos.join(' · '))}.</p>` : ''}
 ${this._docSeccion(13, 'Firmas', `<div class="doc-firmas${otroComandante ? ' tres' : ''}">
   <div class="doc-firma"><div class="esp">${firmaDe('comandante', 'firmaComandanteURL')}</div><div class="ln"><b>${r.comandanteNombre ? app._esc(r.comandanteNombre) : '—'}</b><span>${cargoFirma}${r.comandanteGrado ? ' · ' + app._esc(r.comandanteGrado) : ''}${r.comandanteCC ? ' · CC ' + app._esc(r.comandanteCC) : ''}${r.comandanteEstacion ? ' · ' + app._esc(r.comandanteEstacion) : ''}</span></div></div>
-  ${otroComandante ? `<div class="doc-firma"><div class="esp"></div><div class="ln"><b>${app._esc(comandanteIncidente)}</b><span>Comandante de incidente</span></div></div>` : ''}
+  ${otroComandante ? `<div class="doc-firma"><div class="esp">${firmaDe('comandanteIncidente', 'firmaComandanteIncidenteURL')}</div><div class="ln"><b>${app._esc(comandanteIncidente)}</b><span>Comandante de incidente</span></div></div>` : ''}
   <div class="doc-firma"><div class="esp">${firmaDe('afectado', 'firmaAfectadoURL')}</div><div class="ln"><b>${r.afectadoNombre ? app._esc(r.afectadoNombre) : '—'}</b><span>Afectado / propietario</span></div></div>
 </div>${r.operador ? `<p class="doc-cierre">Registrado en la app por: ${app._esc(r.operador)}${r.operadorGrado ? ' (' + app._esc(r.operadorGrado) + ')' : ''}${r.operadorTel ? ' · Tel. ' + app._esc(r.operadorTel) : ''}</p>` : ''}${bloqueAutentica}`)}
 ${anexo}`;
