@@ -21,12 +21,13 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.94';
+const APP_VERSION = '6.95';
 // Reportes creados desde aquí: firma quien llena el reporte. Los anteriores conservan «Comandante del incidente». Misma fecha en Codigo.gs.
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v6.95: Los nombres de personal salen solo de la base, en reportes y en actividades: si alguien no aparece, elijalo de la lista o corrija como esta escrito. Las personas nuevas las registra un administrador en el Panel, pestana Personal.',
   'v6.94: Las horas van en formato militar en toda la app: 1700 son las 5 de la tarde. El reporte lo firma quien lo llena, y es obligatorio marcar con ⭐ a quien dirigió.',
-  'v6.93: En cada casilla de personal va una sola persona y debe ser de la base: al escribir sale la lista, también sin señal. Si alguien falta, toque No está en la lista y ponga su cédula. Los administradores tienen en el Panel, pestaña Personal, la tarjeta Nombres por corregir para arreglar los nombres viejos de una vez.',
+  'v6.93: En cada casilla de personal va una sola persona y debe ser de la base: al escribir sale la lista, también sin señal. Los administradores tienen en el Panel, pestaña Personal, la tarjeta Nombres por corregir para arreglar los nombres viejos de una vez.',
   'v6.92: Al buscar una persona ya solo salen los nombres de la base, y puede escribir nombre y apellido en cualquier orden. En Operatividad cada persona sale en una sola tarjeta, siempre con su nombre de la base, y el resumen por bombero de la hoja vuelve a actualizarse.',
   'v6.91: Al tocar 👁️ Ver, el reporte ahora muestra qué vehículos salieron, quién iba en cada uno y quién lo dirigió (⭐), y quiénes llegaron por su cuenta. Es la misma información que ya se anota al hacer el reporte; antes no se veía al revisarlo.',
   'v6.90: La pantalla "Revisión para la bonificación" se quitó. Al tocar 👁️ Ver, el reporte muestra arriba lo que le falta para quedar bien diligenciado (tipo, lugar, horas, bomberos, relato, fotos) y las fotos se ven grandes a pantalla completa dentro de la app.',
@@ -3495,17 +3496,16 @@ const app = {
     }
     input.classList.add('nombre-duda');
     const boton = (n, txt, f, clase) => '<button type="button"' + (clase ? ' class="' + clase + '"' : '') + ' data-nombre="' + this._esc(n) + '" onclick="app.' + f + '(this)">' + this._esc(txt) + '</button>';
-    const noEsta = boton('', 'No está en la lista: es una persona nueva', '_personaNueva', 'nombre-otra');
     if (a.estado === 'varias' && firma) {
       aviso.innerHTML = '<p>Firma una sola persona. ¿Quién llena el reporte?</p>' + a.personas.map(p => boton(this._nombreProbable(p), this._nombreProbable(p), '_elegirNombre')).join('');
     } else if (a.estado === 'varias') {
       aviso.innerHTML = '<p>Aquí hay ' + a.personas.length + ' personas y en cada casilla va una sola.</p><ul>'
         + a.personas.map(p => '<li>' + this._esc(this._nombreProbable(p)) + '</li>').join('') + '</ul>'
-        + boton('', 'Separarlas', '_separarNombres') + (a.seguro ? '' : noEsta);
+        + boton('', 'Separarlas', '_separarNombres');
     } else {
       const sug = a.personas.length ? a.personas[0].sug : [];
       aviso.innerHTML = '<p>' + (sug.length ? 'Ese nombre no está en la base. ¿Es alguno de estos?' : 'Ese nombre no está en la base. Revise cómo está escrito.') + '</p>'
-        + sug.map(n => boton(n, n, '_elegirNombre')).join('') + noEsta
+        + sug.map(n => boton(n, n, '_elegirNombre')).join('')
         + (firma ? '' : '<small>Si es de otra institución, quítelo de aquí y anótelo en «¿Quién más apoyó?».</small>');
     }
     caja.appendChild(aviso);
@@ -3542,32 +3542,6 @@ const app = {
     this.toast('Listo: una persona en cada casilla', 'exito');
   },
 
-  /* Alguien que todavía no está en la base: nombre completo y cédula. El reporte sale y un administrador aprueba después. */
-  async _personaNueva(btn) {
-    const input = (btn.closest('.item-personal') || btn.closest('.campo')).querySelector('input');
-    const escrito = input.value, a = this._analizarNombre(escrito);
-    let nombre = a.limpio || escrito.trim(), cedula = '', error = '';
-    while (true) {
-      const listo = this._confirmarAsync('<b>Persona nueva</b><p class="nueva-ayuda">Escriba el nombre completo y la cédula. Un administrador la aprueba después; el reporte sale igual.</p>'
-        + '<label class="nueva-campo">Nombre completo<input type="text" id="_pnNombre" autocomplete="off" value="' + this._esc(nombre) + '"></label>'
-        + '<label class="nueva-campo">Cédula<input type="text" id="_pnCedula" inputmode="numeric" autocomplete="off" value="' + this._esc(cedula) + '"></label>'
-        + (error ? '<p class="nueva-error" role="alert">' + this._esc(error) + '</p>' : ''), 'Guardar', 'Cancelar');
-      const cN = document.getElementById('_pnNombre'), cC = document.getElementById('_pnCedula');
-      setTimeout(() => { try { (nombre.includes(' ') ? cC : cN).focus(); } catch (e) {} }, 60);
-      if (!(await listo) || !input.isConnected || input.value !== escrito) return;
-      nombre = cN.value.toUpperCase().replace(/\s+/g, ' ').trim(); cedula = cC.value.replace(/[.\s-]/g, '');
-      const b = this._analizarNombre(nombre);
-      if (b.estado === 'una') { nombre = b.personas[0].nombre; break; }   // sí estaba: queda el de la base
-      error = b.estado === 'varias' && b.seguro ? 'Escriba una sola persona.' : nombre.split(' ').length < 2 ? 'Escriba el nombre y el apellido.'
-        : !/^\d{5,11}$/.test(cedula) ? 'La cédula debe tener entre 5 y 11 números.' : '';
-      if (!error) { this._nuevas = Object.assign({}, this._nuevas, { [this._normFuerte(nombre)]: { nombre, cedula } }); break; }
-    }
-    input.value = nombre;
-    this._revisarNombre(input);
-    if (input === this._casillaFirma()) this._firmaCambio();
-    this.recalcularPersonal();
-    this._programarAutoguardado();
-  },
 
   /* Si firma otra persona, el grado y la cédula de la anterior no pueden quedarse. Los de la propia cuenta sí se conocen. */
   _firmaCambio() {
@@ -9413,11 +9387,11 @@ ${anexo}`;
     this._actAtenciones = [];
     this._actIdCliente = null;   // actividad nueva = recibo de idempotencia nuevo
     this._actFotos = { inicio: null, medio: null, fin: null, f4: null, f5: null, f6: null };
-    this._ACT_CAMPOS.concat('actRecursoTipo', 'actRecursoCodigo', 'actRecursoResponsable', 'actBuscarPersonal', 'actNuevoNombre', 'actNuevoCedula', 'actNuevoTel').forEach(id => {
+    this._ACT_CAMPOS.concat('actRecursoTipo', 'actRecursoCodigo', 'actRecursoResponsable', 'actBuscarPersonal').forEach(id => {
       const el = document.getElementById(id); if (el) { el.value = ''; el.classList.remove('cbvi-campo-error'); }
     });
     document.getElementById('actFecha').value = this.fechaLocalISO(new Date()).slice(0, 10);
-    ['actSugerencias', 'actRecursoSug', 'actFormNuevo'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
+    ['actSugerencias', 'actRecursoSug'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
     const rv = document.querySelector('input[name="actModalidad"][value="Voluntaria"]'); if (rv) rv.checked = true;
     this._actPintar();
   },
@@ -9854,30 +9828,6 @@ ${anexo}`;
   },
 
   /* Antes de crear una persona nueva mira si ya está en la base: escribirla otra vez la duplicaba. */
-  async agregarPersonalNuevoActividad() {
-    const v = id => (document.getElementById(id).value || '').trim();
-    const nombre = v('actNuevoNombre').toUpperCase().replace(/\s+/g, ' '), cedula = v('actNuevoCedula').replace(/[.\s-]/g, '');
-    if (!nombre || !cedula) { this.toast('Nombre y cédula son obligatorios', 'error'); return false; }
-    if (nombre.split(' ').length < 2) { this.toast('Escriba el nombre y el apellido', 'error'); return false; }
-    { const n = this._analizarNombre(nombre); if (n.estado === 'varias' && n.seguro) { this.toast('Agregue una sola persona a la vez', 'error'); return false; } }
-    if (cedula.replace(/\D/g, '').length < 5 || cedula.length > 15 || (/^\d+$/.test(cedula) && cedula.length > 11)) { this.toast('Revise la cédula: debe tener entre 5 y 11 números', 'error'); return false; }
-    const limpiar = () => { ['actNuevoNombre', 'actNuevoCedula', 'actNuevoTel'].forEach(id => { document.getElementById(id).value = ''; }); document.getElementById('actFormNuevo').style.display = 'none'; };
-    const nueva = { nombre, cedula, rango: v('actNuevoRango') || 'BOMBERO', telefono: v('actNuevoTel'), email: '', esNuevo: true };
-    if (this._actPersonal.some(x => this._mismaPersona(x, nueva))) { limpiar(); this.toast(nombre + ' ya está en la lista', 'error'); return true; }
-    const igual = this._nombreDeBase(nombre), parecido = igual || this._sugerirNombres(nombre)[0];
-    if (parecido && (igual || await this._confirmarAsync('En la base de personal ya está <b>' + this._esc(parecido) + '</b>.<br><br>¿Es la misma persona?', 'Sí, es la misma', 'No, es otra'))) {
-      let deBase = null;
-      try { deBase = ((await this._pedir({ accion: 'buscarPersonalCBVI', q: parecido }, 20000)).resultados || []).find(x => this._normFuerte(x.nombre) === this._normFuerte(parecido)); } catch (e) {}
-      limpiar();
-      this.seleccionarPersonalActividad(deBase || { nombre: parecido, cedula, rango: nueva.rango, telefono: nueva.telefono, email: '' });
-      return true;
-    }
-    this._actPersonal.push(nueva);
-    this._renderPersonalActividad();
-    limpiar();
-    this.toast(nombre + ' agregado', 'exito');
-    return true;
-  },
 
   _renderPersonalActividad() {
     this._actTocada();
@@ -10007,11 +9957,6 @@ ${anexo}`;
     const volver = (id, texto) => { const el = document.getElementById(id); this.toast(texto, 'error'); el.scrollIntoView({ block: 'center' }); el.focus(); return false; };
     if (v('actRecursoTipo')) { this.agregarRecursoActividad(); if (v('actRecursoTipo')) return false; }
     else if (v('actRecursoCodigo') || v('actRecursoResponsable')) return volver('actRecursoTipo', 'Escribió datos de un vehículo pero no eligió cuál. Elíjalo o borre lo escrito.');
-    if ((v('actNuevoNombre') || v('actNuevoCedula')) && !(await this.agregarPersonalNuevoActividad())) {
-      document.getElementById('actFormNuevo').style.display = 'block';
-      document.getElementById('actFormNuevo').scrollIntoView({ block: 'center' });
-      return false;
-    }
     if (v('actBuscarPersonal')) return volver('actBuscarPersonal', 'Escribió "' + v('actBuscarPersonal') + '" pero no lo agregó. Toque el nombre en la lista o bórrelo.');
     return true;
   },
@@ -10599,7 +10544,7 @@ ${anexo}`;
       const campo = document.getElementById('asistBuscar');
       if (!campo || campo.value.trim() !== texto) return;   // ya escribió otra cosa
       if (!data || !data.ok) { aviso('No se pudo buscar. Revise la señal.'); return; }
-      if (!data.resultados.length) { aviso('Nadie con ese nombre. Si es nuevo, use el botón de abajo para agregarlo.'); return; }
+      if (!data.resultados.length) { aviso('Nadie con ese nombre. Revise cómo está escrito; si falta de verdad, un administrador lo registra primero en el Panel, pestaña Personal.'); return; }
       // I10: los datos van en data-*, nunca dentro del onclick (un nombre preparado podía ejecutar código).
       sug.innerHTML = data.resultados.map(per => '<button type="button" data-n="' + app._esc(per.nombre || '') + '" data-c="' + app._esc(per.cedula || '') + '" data-r="' + app._esc(per.rango || '') + '" onclick="app.agregarAsistente({nombre:this.dataset.n,cedula:this.dataset.c,rango:this.dataset.r})"><b>' + app._esc(per.nombre || '') + '</b><span>' + (per.cedula ? 'CC ' + app._esc(per.cedula) : 'Sin cédula en la base') + '</span></button>').join('');
       sug.hidden = false;

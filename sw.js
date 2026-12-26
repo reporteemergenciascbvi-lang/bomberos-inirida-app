@@ -1,5 +1,5 @@
-/* Service Worker v6.94 - CBVI Reportes
-   v6.94: hora de 24 horas en toda la app y firma de quien llena el reporte
+/* Service Worker v6.95 - CBVI Reportes
+   v6.95: los nombres de personal salen solo de la base (reportes y actividades)
    v6.93: una persona por casilla y solo nombres de la base; Panel con Nombres por corregir.
    v6.92: el buscador de personas solo ofrece gente de la base; Operatividad usa siempre el nombre de la base.
    v6.91: al tocar Ver, el reporte muestra los vehículos que salieron, quién iba en cada uno (⭐ a cargo) y quién llegó por su cuenta.
@@ -29,7 +29,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-94';
+const CACHE = 'bomberos-inirida-v6-95';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
