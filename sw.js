@@ -1,4 +1,5 @@
-/* Service Worker v6.98 - CBVI Reportes
+/* Service Worker v6.99 - CBVI Reportes
+   v6.99: Siguiente avanza aunque falte algo (se exige al enviar); Guardar y salir queda abajo.
    v6.98: en Nuevo incidente se puede ir a cualquier paso y dejar para después; el borrador guarda aunque solo haya una firma.
    v6.97: al marcar la estrella al Comandante de Incidente aparece su espacio de firma; esa firma sale en el PDF oficial
    v6.96: al editar un reporte viejo, un nombre de la base mal escrito se debe corregir antes de guardar
@@ -31,7 +32,7 @@
    NETWORK-FIRST para los archivos del propio sitio: con internet SIEMPRE
    baja la última versión (se acabó el caché viejo pegado en el teléfono).
    El caché queda solo como respaldo cuando NO hay señal. */
-const CACHE = 'bomberos-inirida-v6-98';
+const CACHE = 'bomberos-inirida-v6-99';
 /* v6.76: tiempo de espera de la red antes de abrir con lo guardado. Sin este tope, con señal débil
    (no nula) el teléfono esperaba la red indefinidamente. Solo actúa si hay copia guardada: sin copia
    se sigue esperando la red, igual que antes. */
