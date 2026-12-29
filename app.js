@@ -21,10 +21,11 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.99';
+const APP_VERSION = '7.00';
 // En TODO reporte firma quien lo llenó (ítem 13) y el Comandante de Incidente firma aparte: no se emitió ningún PDF con el esquema viejo, así que no hay papeles que preservar. _firmaLlena ya no distingue por fecha; la constante se conserva solo por paridad con Codigo.gs (misma fecha).
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v7.00: En EDAN ya puede imprimir el RUFE en blanco para llenarlo a mano en el lugar: toque "RUFE en blanco", diga cuántas hojas y listo. Trae una guía de una página que explica qué va en cada casilla. Funciona sin señal.',
   'v6.99: En Nuevo incidente, "Siguiente" ya no lo detiene si falta un dato: avanza y le avisa qué quedó pendiente. Lo obligatorio se pide al enviar, y la app lo lleva a lo que falte. "Guardar y salir" ahora está abajo, junto a "Atrás" y "Siguiente". Se quitaron "Ir a otro paso" y los accesos de la primera pantalla.',
   'v6.98: En Nuevo incidente ya puede ir directo a cualquier paso, también sin señal: toque "Ir a otro paso", o en la primera pantalla "Dónde fue" o "Datos del afectado". Si le falta algo, toque "Dejar para después": lo obligatorio solo se pide al enviar. El borrador se guarda aunque solo tenga una cédula, un celular o una firma, y en Inicio dice qué le falta.',
   'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial y ahora también se guarda si la agregás o la cambiás al editar un reporte ya enviado (antes esa firma se perdía al editar). En "Ver" el reporte muestra por separado la firma de quien llenó el reporte y la del Comandante de Incidente, para no confundirlos. Quien llena el reporte sigue firmando en el item 13. El PDF oficial y la página de verificación del QR ya no dicen «Comandante» en ningún reporte: todos muestran «quien llenó el reporte» y, aparte, el Comandante de Incidente (⭐) — como aún no se había emitido ningún documento con el formato anterior, se unificó también en los reportes viejos.',
@@ -14411,7 +14412,8 @@ ${anexo}`;
     const x = si => '<td class="x">' + (si ? 'X' : '') + '</td>';
     const cod = (lista, v, edad) => { const c = this._edanCodigoRufe(lista, v, edad); return c ? '<b>' + esc(c) + '</b>' : '<small>' + esc(v) + '</small>'; };
     const leyenda = (t, lista, cols) => '<div class="ley"><b>' + t + '</b><ol style="columns:' + cols + '">' + C[lista].slice(0, lista === 'tiposDoc' ? 10 : undefined).map(o => '<li>' + esc(o[1].replace(' · ', ' ')) + '</li>').join('') + '</ol></div>';
-    const hojas = [];
+    const hojas = [], blanco = Number(e.blanco) || 0, raya = mm => '<span class="raya" style="width:' + mm + 'mm"></span>';
+    for (let i = 0; i < blanco; i++) hojas.push({ h: this._edanHogarVacio(1), lista: [], desde: 0, parte: '' });
     this._edanFamilias(e.personas).filter(f => !fam || f.familia === fam).forEach(f => {
       const h = e.hogares.find(y => y.familia === f.familia), P = f.idx.map(i => e.personas[i]), n = Math.ceil(P.length / 10);
       for (let i = 0; i < n; i++) hojas.push({ h, lista: P.slice(i * 10, i * 10 + 10), desde: i * 10, parte: n > 1 ? ' · Hoja ' + (i + 1) + ' de ' + n : '' });
@@ -14427,9 +14429,9 @@ ${anexo}`;
       const bienes = Array.from({ length: 7 }, (_, i) => '<tr><td>' + esc(C.bien[i]) + '</td>' + x(h.tipoBien === C.bien[i]) + '<td>' + esc(C.bien[i + 7]) + '</td>' + x(h.tipoBien === C.bien[i + 7]) + '</tr>').join('');
       const marcas = (t, l, v) => '<table><tr><th colspan="2">' + t + '</th></tr>' + l.map(o => '<tr><td>' + esc(o) + '</td>' + x(o === v) + '</tr>').join('') + '</table>';
       const agro = Array.from({ length: 4 }, (_, i) => { const c = h.cultivos[i] || {}, a = h.animales[i] || {}; return '<tr><td class="c n">' + (i + 1) + '</td><td>' + esc(c.cultivo) + '</td><td>' + esc(c.unidad) + '</td><td>' + esc(c.area) + '</td><td>' + esc(a.especie) + '</td><td>' + esc(a.cantidad || '') + '</td></tr>'; }).join('');
-      return '<section class="hoja"><header>' + (escudo ? '<img src="' + esc(escudo) + '" alt="">' : '') + '<div><h1>Registro Unifamiliar de Emergencias (RUFE)</h1><div class="sub">Cuerpo de Bomberos Voluntarios de Inírida · Familia ' + esc(h.familia) + parte
+      return '<section class="hoja"><header>' + (escudo ? '<img src="' + esc(escudo) + '" alt="">' : '') + '<div><h1>Registro Unifamiliar de Emergencias (RUFE)</h1><div class="sub">Cuerpo de Bomberos Voluntarios de Inírida · Familia ' + (blanco ? raya(16) + ' · Hoja ' + raya(9) + ' de ' + raya(9) : esc(h.familia) + parte)
         + '</div></div><div class="cod">Campos del formato<br><b>FR-1703-SMD-69</b> versión 01</div></header>'
-        + '<table class="cab"><tr><th>Departamento</th><td>' + esc(e.departamento) + '</td><th>Evento</th><td>' + esc(this._edanTitulo(e)) + '</td><th rowspan="2">Fecha RUFE</th><td rowspan="2" class="c">' + dia(h.fechaRufe) + '</td></tr>'
+        + '<table class="cab"><tr><th>Departamento</th><td>' + esc(e.departamento) + '</td><th>Evento</th><td>' + (blanco ? '' : esc(this._edanTitulo(e))) + '</td><th rowspan="2">Fecha RUFE</th><td rowspan="2" class="c">' + dia(h.fechaRufe) + '</td></tr>'
         + '<tr><th>Municipio</th><td>' + esc(e.municipio) + '</td><th>Fecha evento</th><td>' + dia((e.secciones || {}).fechaEvento || e.fecha) + '</td></tr></table>'
         + '<div class="cuatro"><table><tr><th colspan="4">Ubicación del bien</th></tr><tr><td>Urbano</td>' + x(h.zona === 'URBANO') + '<td>Rural</td>' + x(h.zona === 'RURAL') + '</tr>'
         + [['Corregimiento', h.corregimiento], ['Vereda / sector / barrio', h.sector], ['Dirección', h.direccion]].map(r => '<tr><td>' + r[0] + '</td><td colspan="3"><b class="dato">' + esc(r[1]) + '</b></td></tr>').join('')
@@ -14442,9 +14444,10 @@ ${anexo}`;
         + '<div><div class="vobo"><div><b>Vo.Bo. CMGRD/CDGRD</b></div><div><b>Observaciones</b><p' + (String(h.observaciones || '').length > 260 ? ' class="largo"' : '') + '>' + esc(h.observaciones) + '</p></div></div>'
         + '<p class="nota">«Los datos personales solicitados serán tratados y almacenados de manera confidencial por la UNGRD con el fin de realizar análisis estadísticos y mejorar nuestros servicios; en ningún caso serán utilizados para otros propósitos, ni compartidos con terceros sin su consentimiento. '
         + 'Al proporcionar sus datos, usted manifiesta que ha leído y entendido la Política de Tratamiento de Datos de la entidad, disponible en: https://portal.gestiondelriesgo.gov.co/Documents/Ley_Transparencia/Politica-de-Tratamiento-de-Datos-Personales.pdf.»</p></div></div>'
-        + '<p class="quien">Diligenció: <b>' + esc(e.elaboradoPor) + '</b>' + (e.cargo ? ', ' + esc(e.cargo) : '') + ' · ' + esc(e.entidad) + ' · ' + esc(e.id) + '</p></section>';
-    }).join('');
-    return '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>RUFE — ' + esc(e.municipio) + ' — ' + esc(e.fecha) + '</title><style>'
+        + (blanco ? '<p class="quien"><span class="caja"></span> Se informó al jefe de hogar para qué se usan los datos &nbsp; · &nbsp; Diligenció: ' + raya(75) + ' &nbsp; Cargo: ' + raya(32) + '</p></section>'
+        : '<p class="quien">Diligenció: <b>' + esc(e.elaboradoPor) + '</b>' + (e.cargo ? ', ' + esc(e.cargo) : '') + ' · ' + esc(e.entidad) + ' · ' + esc(e.id) + '</p></section>');
+    }).join('') + (blanco && e.guia ? this._edanRufeGuia() : '');
+    return '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>RUFE — ' + (blanco ? 'en blanco' : esc(e.municipio) + ' — ' + esc(e.fecha)) + '</title><style>'
       + this._docFuentes() + '@page{size:letter landscape;margin:0}*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-family:Barlow,Arial,sans-serif;color:#16223f;margin:0;font-size:7.6pt}'
       + '.hoja{width:279mm;height:215mm;overflow:hidden;padding:7mm 9mm 5mm;break-after:page}.hoja:last-child{break-after:auto}'
       + 'header{display:flex;gap:10px;align-items:center;border-bottom:2.3pt solid #d81f27;padding-bottom:4px;margin-bottom:5px}header img{width:40px;height:40px;object-fit:contain}h1{font-family:Oswald,Arial,sans-serif;font-size:14pt;line-height:1.15;margin:0}.sub{color:#566074}.cod{margin-left:auto;text-align:right;font-size:7pt;color:#566074}.cod b{color:#16223f;font-size:8.6pt}'
@@ -14454,7 +14457,63 @@ ${anexo}`;
       + '.leyendas{display:grid;grid-template-columns:29% 45% 1fr;gap:10px;margin:4px 0}.ley{font-size:6.3pt;line-height:1.25}.ley ol{list-style:none;margin:0;padding:0;column-gap:8px}.ley li{break-inside:avoid}'
       + '.abajo{display:grid;grid-template-columns:47% 1fr;gap:10px}.agro td{height:5mm}.vobo{display:grid;grid-template-columns:42% 1fr;border:.5pt solid #9aa3ae}.vobo>div{height:23mm;padding:2px 4px;overflow:hidden;font-size:7pt}.vobo>div+div{border-left:.5pt solid #9aa3ae}.vobo p{margin:1px 0 0;overflow-wrap:anywhere}.vobo .largo{font-size:6.2pt;line-height:1.15}'
       + '.nota{font-size:5.9pt;line-height:1.25;font-style:italic;margin:3px 0 0}.quien{margin:4px 0 0;font-size:7pt}'
+      + (blanco ? '.raya{display:inline-block;height:4mm;border-bottom:.6pt solid #16223f;vertical-align:baseline}.caja{display:inline-block;width:3.6mm;height:3.6mm;border:.9pt solid #16223f;vertical-align:-.6mm}.gente tbody td{height:6.95mm}.ley{font-size:6.6pt}.agro tr:nth-child(2) th:nth-child(2){width:23%!important}.agro tr:nth-child(2) th:nth-child(5){width:28%!important}'
+        // Más ancho donde se escribe a mano: dirección, vereda, evento y fechas.
+        + '.cab th{width:9%}.cab tr:first-child td:nth-child(2){width:15%}.cab tr:first-child td:nth-child(6){width:15%}.cuatro{grid-template-columns:41.5% 12.5% 12.5% 1fr;gap:6px;margin-bottom:4px}.cuatro table:first-child td:first-child{width:27%}.cuatro table:first-child tr:nth-child(n+3):nth-child(-n+5) td{height:5.5mm}'
+        + '.guia header{margin-bottom:7px}'
+        + '.guia .cols{columns:3;column-gap:8mm;height:172mm;column-fill:auto}.guia .cols section{margin:0 0 3.4mm}.guia h2{break-after:avoid}.guia li{break-inside:avoid}.guia h2{font-family:Oswald,Arial,sans-serif;font-size:11pt;font-weight:600;line-height:1.2;margin:0 0 1mm;color:#b3161d}.guia ul{margin:0;padding:0 0 0 3.6mm;font-size:10pt;line-height:1.32}.guia li{margin:0 0 .8mm}' : '')
       + '</style></head><body>' + cuerpo + '</body></html>';
+  },
+
+  /* v7.00: RUFE en blanco para llenar a mano. Es la misma hoja de arriba, vacía: no lleva datos de ningún EDAN ni necesita señal. */
+  _edanRufeBlanco() {
+    const modal = document.createElement('div');
+    modal.className = 'cbvi-modal-js';
+    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+    modal.innerHTML = '<div class="edan-modal" role="dialog" aria-label="RUFE en blanco"><h3>RUFE en blanco</h3>'
+      + '<p class="edan-ayuda">Para llenar a mano en el lugar. Use una hoja por familia.</p>'
+      + '<div class="edan-campo"><label for="rufeHojas">¿Cuántas hojas? (1 a 30)</label><div class="edan-cont"><button type="button" data-n="-1" aria-label="Una hoja menos">−</button>'
+      + '<input type="text" inputmode="numeric" maxlength="2" id="rufeHojas" value="1"><button type="button" data-n="1" aria-label="Una hoja más">+</button></div></div>'
+      + '<label class="edan-check edan-check-ancho"><input type="checkbox" id="rufeGuia" checked><span>Agregar la guía para llenarlo (1 página)</span></label>'
+      + '<div class="edan-2col rufe-botones"><button type="button" class="edan-btn-sec">Cancelar</button><button type="button" class="edan-btn-pri">Imprimir</button></div></div>';
+    document.body.appendChild(modal);
+    const cerrar = () => app._cerrarModalJS(modal), n = modal.querySelector('#rufeHojas'), guia = modal.querySelector('#rufeGuia');
+    const hojas = v => Math.max(1, Math.min(30, parseInt(v, 10) || 1));
+    modal.querySelectorAll('[data-n]').forEach(b => { b.onclick = () => { n.value = hojas(hojas(n.value) + Number(b.dataset.n)); }; });
+    n.onfocus = () => n.select();
+    n.onchange = () => { n.value = hojas(n.value); };
+    modal.querySelector('.edan-btn-sec').onclick = cerrar;
+    modal.querySelector('.edan-btn-pri').onclick = () => { const c = hojas(n.value), g = guia.checked; cerrar(); this._edanImprimirRufeBlanco(c, g); };
+    modal.onclick = ev => { if (ev.target === modal) cerrar(); };
+  },
+
+  _edanImprimirRufeBlanco(hojas, guia) {
+    const w = window.open('', '_blank', 'width=1200,height=850');
+    if (!w) { this.toast('El navegador bloqueó la ventana. Permita pop-ups e intente de nuevo.', 'error'); return; }
+    try { w.opener = null; } catch (e) {}
+    w.document.write(this._edanRufeHtml(Object.assign(this._edanVacio(), { id: '', fecha: '', elaboradoPor: '', cargo: '', blanco: hojas, guia: !!guia })));
+    w.document.close();
+    this._imprimirCuandoCarguenImagenes(w, 10000);
+  },
+
+  /* En el orden de la hoja. Textos propios del Cuerpo: no es un documento de la UNGRD. */
+  _edanRufeGuia() {
+    const s = (t, l) => '<section><h2>' + t + '</h2><ul>' + l.map(x => '<li>' + x + '</li>').join('') + '</ul></section>';
+    return '<section class="hoja guia"><header><div><h1>Guía para llenar el RUFE</h1><div class="sub">Cuerpo de Bomberos Voluntarios de Inírida · Siga el orden de la hoja, de arriba hacia abajo</div></div></header><div class="cols">'
+      + s('Antes de empezar', ['Una hoja por familia. Si en la casa viven dos familias, use dos hojas.', 'Hable con el jefe o la jefa de hogar y léale esto: <b>«Estos datos se usan solo para atender esta emergencia. Se entregan al Consejo de Gestión del Riesgo y a la UNGRD».</b> Después marque la casilla del final de la hoja.',
+        'Escriba con esfero y en letra de imprenta. Marque con X.', 'Lo que no sepan, déjelo vacío o marque «No informa». No lo suponga.'])
+      + s('1. Encabezado', ['<b>Familia:</b> número seguido: 1, 2, 3… Si van varios equipos, repártanse los números para no repetirlos.', '<b>Evento:</b> inundación, vendaval, incendio…', '<b>Fecha evento:</b> el día que ocurrió. <b>Fecha RUFE:</b> el día que llena la hoja.'])
+      + s('2. Ubicación del bien', ['Marque Urbano o Rural. El corregimiento, solo si aplica.', 'Escriba la vereda, el sector, el barrio o la comunidad.', 'Si no hay dirección, escriba una seña: «al lado de la escuela».'])
+      + s('3. Alojamiento actual', ['Pregunte: <b>«¿Dónde están durmiendo?»</b>', 'En su casa: lugar habitual. En un albergue o donde otra persona: evacuado.'])
+      + s('4. Forma de tenencia', ['Pregunte: <b>«¿La casa es de ustedes?»</b>', '<b>Propietario:</b> tiene escritura registrada.', '<b>Poseedor:</b> vive como dueño, pero sin escritura.', '<b>Arrendatario:</b> paga arriendo.', '<b>Ocupante:</b> vive en un terreno que no es suyo, como un baldío.'])
+      + s('5. Estado del bien: una sola X', ['<b>Habitable:</b> se puede vivir ahí.', '<b>Averiado:</b> tiene daños que se pueden reparar.', '<b>No habitable:</b> sigue en pie, pero no es seguro vivir ahí.', '<b>Destruido:</b> no se puede reparar.'])
+      + s('6. Tipo de bien: una sola X', ['Lo que se afectó: vivienda, finca, local…'])
+      + s('7. Personas', ['En la fila 1 va el jefe o la jefa de hogar, con parentesco 1. Después, los demás.', '<b>Tipo de documento, parentesco y pertenencia étnica:</b> escriba el número de las listas que están debajo de la tabla.', '<b>Sin documento:</b> escriba 6 si es menor de edad o 7 si es adulto, y deje vacío el número.', '<b>PPT o PEP:</b> escriba 10 y, en la casilla del número, «PPT» o «PEP» y el número.',
+        '<b>Identidad de género:</b> encierre M (masculino), F (femenino) o T (transgénero), según lo que diga la persona.', '<b>Fecha de nacimiento:</b> día, mes y año. Si no la saben, escriba la edad: «35 años».', '<b>Pertenencia étnica:</b> lo que diga la persona. Si no quiere responder, déjela vacía.', '<b>Más de 10 personas:</b> siga en otra hoja con el mismo número de familia y escriba «Hoja 2 de 2».'])
+      + s('8. Sector agropecuario', ['Solo lo que se perdió o se dañó.', '<b>Unidad:</b> hectáreas, fanegadas, metros cuadrados o unidades.', '<b>Animales:</b> cuáles y cuántos.'])
+      + s('9. Observaciones', ['Escriba si alguien necesita atención médica, comida, cobijas, materiales o un lugar para dormir.', 'El cuadro <b>Vo.Bo. CMGRD/CDGRD</b> no se llena: es del Consejo de Gestión del Riesgo.'])
+      + s('Antes de irse', ['Lea en voz alta los nombres, los documentos y el teléfono para confirmarlos.', 'Escriba su nombre en «Diligenció».', 'La hoja tiene datos personales: no le tome fotos ni la envíe por WhatsApp. Entréguela en la estación.', 'Para pasarla a la app: <b>EDAN, paso 8, Familias (RUFE)</b>.'])
+      + '</div><p class="quien">Guía interna del Cuerpo de Bomberos Voluntarios de Inírida. No es un documento oficial de la UNGRD.</p></section>';
   },
 
   // 13 personas por hoja, 2 filas por persona (nombres / apellidos), como el FR-1703-SMD-08.
