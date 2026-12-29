@@ -21,10 +21,11 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '7.01';
+const APP_VERSION = '7.02';
 // En TODO reporte firma quien lo llenó (ítem 13) y el Comandante de Incidente firma aparte: no se emitió ningún PDF con el esquema viejo, así que no hay papeles que preservar. _firmaLlena ya no distingue por fecha; la constante se conserva solo por paridad con Codigo.gs (misma fecha).
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v7.02: Los dibujos llegaron al resto de la app: inicio, pasos del reporte, causas, todo EDAN y el manual. Ahora tienen más detalle y se mueven al tocarlos o al abrir la pantalla. Al enviar verá el camión en camino. Si su teléfono pide menos movimiento, se quedan quietos.',
   'v7.01: Ahora hay dibujos que ayudan a llenar: en Nuevo incidente (tipo, horas, fotos y daños), en Nueva actividad (toque el dibujo de lo que hicieron), en Asistencia y en EDAN, donde la misma casa muestra cada estado del daño. Lo que se guarda no cambia.',
   'v7.00: En EDAN ya puede imprimir el RUFE en blanco para llenarlo a mano en el lugar: toque "RUFE en blanco", diga cuántas hojas y listo. Trae una guía de una página que explica qué va en cada casilla. Funciona sin señal.',
   'v6.99: En Nuevo incidente, "Siguiente" ya no lo detiene si falta un dato: avanza y le avisa qué quedó pendiente. Lo obligatorio se pide al enviar, y la app lo lleva a lo que falte. "Guardar y salir" ahora está abajo, junto a "Atrás" y "Siguiente". Se quitaron "Ir a otro paso" y los accesos de la primera pantalla.',
@@ -356,21 +357,21 @@ const UNIDADES_AREA = [
 const PASOS_FORM = [
   { id: 'tipo', titulo: '¿Qué pasó?', ayuda: 'Marque el tipo de incidente.' },
   { id: 'cuando', titulo: '¿Cuándo fue?', ayuda: 'Hora de la llamada, salida, llegada y cierre.' },
-  { id: 'donde', titulo: '¿Dónde fue?', ayuda: 'El GPS llena lo que puede. Complete o corrija.' },
-  { id: 'aviso', titulo: '¿Quién avisó?', ayuda: 'Si el aviso fue anónimo, siga al siguiente paso.' },
+  { id: 'donde', titulo: '¿Dónde fue?', dib: 'i-mapa', ayuda: 'El GPS llena lo que puede. Complete o corrija.' },
+  { id: 'aviso', titulo: '¿Quién avisó?', dib: 'p-aviso', ayuda: 'Si el aviso fue anónimo, siga al siguiente paso.' },
   { id: 'relato', titulo: '¿Qué reportaron y qué encontraron?', ayuda: 'Puede dictarlo con el micrófono del teclado.' },
   { id: 'fotos', titulo: 'Fotos del incidente', ayuda: 'Hasta 6. Si no tiene, siga.' },
   { id: 'equipo', titulo: '¿Quiénes atendieron?', ayuda: 'Elija el vehículo y anote quiénes iban. Si alguien llegó por su cuenta, elija Personal. Marque con ⭐ a quien dirigió.' },
-  { id: 'acciones', titulo: '¿Qué hizo el cuerpo de bomberos?', ayuda: 'Cuéntelo en orden, paso a paso.' },
+  { id: 'acciones', titulo: '¿Qué hizo el cuerpo de bomberos?', dib: 'p-accion', ayuda: 'Cuéntelo en orden, paso a paso.' },
   { id: 'aplica', titulo: '¿Qué más hubo?', ayuda: 'Responda Sí o No. Solo verá lo que aplica.' },
-  { id: 'victimas', si: 'victimas', titulo: 'Víctimas', ayuda: 'Agregue a cada persona. El total se cuenta solo.' },
+  { id: 'victimas', si: 'victimas', titulo: 'Víctimas', dib: 'victima', ayuda: 'Agregue a cada persona. El total se cuenta solo.' },
   { id: 'danos', si: 'danos', titulo: 'Daños y afectados', ayuda: 'Toque solo lo que se dañó. Lo que no toque queda en cero.' },
-  { id: 'afectado', si: 'afectado', titulo: 'Propietario o responsable', ayuda: 'La persona a cargo del lugar. Pídale que firme.' },
-  { id: 'causa', si: 'causa', titulo: '¿Por qué ocurrió?', ayuda: 'Marque la causa y anote lo que la apoya.' },
-  { id: 'orgs', si: 'orgs', titulo: '¿Quién más apoyó?', ayuda: 'Agregue cada entidad o persona.' },
-  { id: 'notas', titulo: 'Observaciones y recomendaciones', ayuda: 'Opcional. Si no hay nada más, siga.' },
-  { id: 'firma', titulo: 'Firma de quien llena el reporte', ayuda: 'Revise su nombre, grado y cédula, y firme.' },
-  { id: 'revisar', titulo: 'Revise y envíe', ayuda: 'Toque cualquier línea para cambiarla.' }
+  { id: 'afectado', si: 'afectado', titulo: 'Propietario o responsable', dib: 'duenio', ayuda: 'La persona a cargo del lugar. Pídale que firme.' },
+  { id: 'causa', si: 'causa', titulo: '¿Por qué ocurrió?', dib: 'causa', ayuda: 'Marque la causa y anote lo que la apoya.' },
+  { id: 'orgs', si: 'orgs', titulo: '¿Quién más apoyó?', dib: 'orgs', ayuda: 'Agregue cada entidad o persona.' },
+  { id: 'notas', titulo: 'Observaciones y recomendaciones', dib: 'p-notas', ayuda: 'Opcional. Si no hay nada más, siga.' },
+  { id: 'firma', titulo: 'Firma de quien llena el reporte', dib: 'p-firma', ayuda: 'Revise su nombre, grado y cédula, y firme.' },
+  { id: 'revisar', titulo: 'Revise y envíe', dib: 'p-revisar', ayuda: 'Toque cualquier línea para cambiarla.' }
 ];
 const PREGUNTAS_FORM = [
   { k: 'victimas', dib: 'victima', q: '¿Hubo personas heridas, fallecidas, desaparecidas o rescatadas?' },
@@ -466,6 +467,8 @@ const CAUSAS = [
   'Intencional (incendio provocado)', 'Natural (rayo, sismo, etc.)',
   'En investigación', 'Otra'
 ];
+// v7.02: dibujo de cada causa, en el mismo orden de CAUSAS.
+const CAUSAS_DIBUJO = ['c-elec', 'c-desc', 'c-nino', 'c-gas', 'c-corto', 'c-meca', 'c-inte', 'c-natu', 'causa', 'act-otra'];
 
 /* v6.10: FUENTE ÚNICA de los vehículos reales de la estación. Lo pidió Jeferson:
    hasta hoy los tres formularios que preguntan "qué vehículo" usaban indicativos
@@ -664,6 +667,7 @@ const app = {
     this.escucharConexion();
     this._h24Montar(document);
     this.inicializarCheckboxes();
+    this._dibEscuchar();
     this.poblarSelectVehiculos();
     this.inicializarFirmas();
     this.configurarFoto();
@@ -1554,6 +1558,7 @@ const app = {
     _pantallaDestino.classList.add('activa');
     this.pantallaActual = pantallaId;
     window.scrollTo(0, 0);
+    this._dibVivo(_pantallaDestino.querySelector('.ui-intro > .dib, .home-cta .dib'));
     // v5.89: actualizar la barra inferior SIEMPRE (incluido el early-return
     // del login, que es justo donde debe quedar oculta).
     this._actualizarBottomNav(pantallaId);
@@ -2335,10 +2340,10 @@ const app = {
     this._actPintarTipos();
 
     const causas = document.getElementById('checkboxCausas');
-    causas.innerHTML = CAUSAS.map(c => `
+    causas.innerHTML = CAUSAS.map((c, i) => `
       <label class="checkbox-card">
         <input type="checkbox" value="${c}" data-grupo="causas">
-        <span>${c}</span>
+        ${app._dib(CAUSAS_DIBUJO[i])}<span>${c}</span>
       </label>
     `).join('');
   },
@@ -4298,6 +4303,11 @@ const app = {
     f.classList.remove('ver-ayuda');
     f.classList.toggle('paso-final', paso.id === 'revisar');
     document.getElementById('pasoTitulo').textContent = paso.titulo;
+    document.getElementById('pasoCabeza').classList.toggle('con-dib', !!paso.dib);
+    document.getElementById('pasoDib').innerHTML = paso.dib ? this._dib(paso.dib) : '';
+    this._dibVivo(document.querySelector('#pasoDib .dib'));
+    // Las cuatro horas se mueven en el orden en que pasaron.
+    if (paso.id === 'cuando') f.querySelectorAll('.seccion-form:not(.paso-no) label.con-dib .dib').forEach((d, i) => setTimeout(() => this._dibVivo(d), i * 450));
     document.getElementById('pasoAyuda').textContent = paso.ayuda;
     document.getElementById('btnPasoAyuda').hidden = !f.querySelector('.seccion-form:not(.paso-no) .ayuda-seccion');
     document.getElementById('btnPasoAyuda').setAttribute('aria-expanded', 'false');
@@ -4902,7 +4912,7 @@ const app = {
     return {
       pintar: (clase, titulo, texto, boton) => {
         caja.className = clase;
-        caja.innerHTML = (clase === 'subiendo' ? '<div class="ld-despacho-g"><i></i><i></i><i></i></div>' : '') + '<h3>' + this._esc(titulo) + '</h3>'
+        caja.innerHTML = this._dib({ subiendo: 'envio', recibido: 'envio-ok', guardado: 'envio-guard' }[clase]).replace('"dib"', '"dib vivo"') + '<h3>' + this._esc(titulo) + '</h3>'
           + texto.filter(Boolean).map(t => '<p>' + this._esc(t) + '</p>').join('') + (boton ? '<button type="button" class="btn btn-primary">' + this._esc(boton) + '</button>' : '');
         const b = caja.querySelector('button');
         if (b) { b.onclick = () => tocar('toque'); try { b.focus(); } catch (e) {} }
@@ -11159,7 +11169,7 @@ ${anexo}`;
     const cont = document.getElementById('deudoresContenido');
     if (!cont) return;
     if (!this.esAdmin()) {
-      cont.innerHTML = '<div style="text-align:center;padding:40px;"><div style="font-size:40px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div><div style="color:#999;margin-top:10px;">Solo administradores pueden ver esto</div></div>';
+      cont.innerHTML = '<div style="text-align:center;padding:40px;">' + this._dib('i-candado').replace('"dib"', '"dib dib-candado"') + '<div style="color:#999;margin-top:10px;">Solo administradores pueden ver esto</div></div>';
       return;
     }
     cont.innerHTML = this._skeleton(3);
@@ -11255,7 +11265,7 @@ ${anexo}`;
     const cont = document.getElementById('operatividadContenido');
     if (!cont) return;
     if (!this.esAdmin()) {
-      cont.innerHTML = '<div style="text-align:center;padding:40px;"><div style="font-size:40px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div><div style="color:#999;margin-top:10px;">Solo administradores pueden ver la operatividad</div></div>';
+      cont.innerHTML = '<div style="text-align:center;padding:40px;">' + this._dib('i-candado').replace('"dib"', '"dib dib-candado"') + '<div style="color:#999;margin-top:10px;">Solo administradores pueden ver la operatividad</div></div>';
       return;
     }
     if (!this._operAnio) this._operAnio = String(new Date().getFullYear());   // sin año, "Todo el año" sumaba todos los años
@@ -12251,6 +12261,26 @@ ${anexo}`;
   /* v7.01: dibujo de ayuda (los símbolos dib-* de index.html). Va siempre junto a su texto. */
   _dib(id) {
     return '<svg class="dib" viewBox="0 0 48 40" aria-hidden="true" focusable="false"><use href="#dib-' + id + '" xlink:href="#dib-' + id + '"></use></svg>';
+  },
+  /* v7.02: mueve un dibujo una vez y lo deja quieto. Quitar y volver a poner la clase es lo que permite repetirlo. */
+  _dibVivo(d) {
+    if (!d) return;
+    clearTimeout(d._tVivo);
+    d.classList.remove('vivo'); void d.getBoundingClientRect(); d.classList.add('vivo');
+    d._tVivo = setTimeout(() => d.classList.remove('vivo'), 2800);
+  },
+  _dibEscuchar() {
+    document.addEventListener('click', e => {
+      const q = e.target.closest && e.target.closest('button, label, summary, .foto-slot, .ui-intro, .paso-cabeza, .con-dib, .asi-clave li');
+      const d = q && q.querySelector('.dib');
+      if (!d || q.closest('.aviso-envio')) return;
+      const ruta = q.dataset.ruta, valor = q.dataset.valor;
+      // EDAN vuelve a pintar la pantalla con cada toque: se busca el botón nuevo, el mismo dato y valor.
+      requestAnimationFrame(() => {
+        const b = d.isConnected ? null : [...document.querySelectorAll('.edan-seg button')].find(x => x.dataset.ruta === ruta && x.dataset.valor === valor);
+        this._dibVivo(d.isConnected ? d : b && b.querySelector('.dib'));
+      });
+    }, true);
   },
   _pictoId(clasificacionArr) {
     const arr = Array.isArray(clasificacionArr) ? clasificacionArr : [];
@@ -13991,8 +14021,8 @@ ${anexo}`;
     // v6.69: una cifra por tipo de negocio (antes una matriz de 24 casillas).
     comercio: [['micro', 'Microempresas'], ['pequenas', 'Pequeñas empresas'], ['medianas', 'Medianas empresas'], ['informal', 'Comercio informal']],
     saludFlags: [['destruido', 'Destruido'], ['averiado', 'Averiado'], ['zonaImpacto', 'En zona de impacto'], ['sinAcceso', 'Sin acceso'], ['emergenciaInterna', 'Emergencia interna']],
-    sugerencias: [['Agua potable', 'Servicios'], ['Kits de alimentación', 'Alimentación'], ['Kits de aseo', 'Asistencia humanitaria'], ['Alojamiento temporal', 'Vivienda'],
-      ['Motobomba', 'Equipos'], ['Maquinaria amarilla', 'Vías'], ['Atención en salud', 'Salud']]
+    sugerencias: [['Agua potable', 'Servicios', 'n-agua'], ['Kits de alimentación', 'Alimentación', 'n-comida'], ['Kits de aseo', 'Asistencia humanitaria', 'n-aseo'], ['Alojamiento temporal', 'Vivienda', 'n-carpa'],
+      ['Motobomba', 'Equipos', 'n-motob'], ['Maquinaria amarilla', 'Vías', 'n-maqui'], ['Atención en salud', 'Salud', 't-paux']]
   },
   // v6.69: en el selector van primero los eventos que ocurren en Guainía; la impresión usa el orden oficial.
   _EDAN_EVENTOS_UI: ['Inundación', 'Incendio forestal', 'Incendio urbano', 'Vendaval', 'Tormenta eléctrica', 'Deslizamiento', 'Incidente con materiales peligrosos',
@@ -14060,14 +14090,14 @@ ${anexo}`;
         'Lo que puede pasar después: deslizamiento, creciente, colapso.');
       h += this._eFotos('evento', 'Fotos del evento', 'Panorámica de la zona afectada, nivel del agua, frente del incendio.');
     } else if (p === 3) {
-      h += card('Población afectada', this._eCont('heridos', 'Heridos') + this._eCont('muertos', 'Muertos') + this._eCont('desaparecidos', 'Desaparecidos')
-        + this._eCont('familiasAfectadas', 'Familias afectadas') + this._eCont('personasAfectadas', 'Personas afectadas'),
+      h += card('Población afectada', this._eCont('heridos', 'Heridos', '', false, 'victima') + this._eCont('muertos', 'Muertos', '', false, 'e-luto') + this._eCont('desaparecidos', 'Desaparecidos', '', false, 't-busq')
+        + this._eCont('familiasAfectadas', 'Familias afectadas', '', false, 'familia') + this._eCont('personasAfectadas', 'Personas afectadas', '', false, 'e-persona'),
         'Solo datos verificados. Afectado: sufrió daño o pérdida. Damnificado: perdió su vivienda o sus medios de vida.');
       h = this._edanHtmlAvisos(3) + h;
     } else if (p === 4) {
       h += card('Vivienda urbana', this._eCont('vivUrbAveriadas', 'Averiadas', '', false, 'casa-ave') + this._eCont('vivUrbDestruidas', 'Destruidas', '', false, 'casa-des'));
       h += card('Vivienda rural', this._eCont('vivRurAveriadas', 'Averiadas', '', false, 'casa-ave') + this._eCont('vivRurDestruidas', 'Destruidas', '', false, 'casa-des'));
-      h += card('Edificaciones públicas', C.edificaciones.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.edificaciones.' + k + '.estado', t, true)
+      h += card('Edificaciones públicas', C.edificaciones.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.edificaciones.' + k + '.estado', t, true, 'ed-' + k)
         + this._eTxt('secciones.edificaciones.' + k + '.nota', 'Nota (opcional)', { max: 300 }) + '</div>').join(''),
         'Toque el estado que vio. Tocar de nuevo el mismo lo deja como "No evaluado".');
       h += this._eFotos('vivienda', 'Fotos de viviendas y edificaciones', 'Fachadas y daños visibles. Evite fotos de personas: no hacen falta para el EDAN.');
@@ -14083,7 +14113,7 @@ ${anexo}`;
       h += card('Transporte', C.transporte.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.transporte.' + k + '.estado', t, false, 's-' + k)
         + this._eTxt('secciones.transporte.' + k + '.descripcion', 'Descripción', { max: 300 }) + '</div>').join(''),
         'En Inírida el fluvial y el aéreo son vitales.');
-      h += card('Telecomunicaciones', C.telecom.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.telecom.' + k + '.estado', t) + '</div>').join(''));
+      h += card('Telecomunicaciones', C.telecom.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.telecom.' + k + '.estado', t, false, 'tc-' + k) + '</div>').join(''));
       h += card('Instalaciones de salud', this._eRepetidor('salud', 'Instalación', i => this._eTxt('secciones.salud.' + i + '.nombre', 'Nombre', { max: 200 })
         + this._eSeg('secciones.salud.' + i + '.servicio', [['En servicio', '✓', 'e-ok', '', 'casa-ok'], ['Uso restringido', '!', 'e-res', 'Restringido', 'casa-res'], ['Fuera de servicio', '⊘', 'e-fds', '', 'casa-fds']], 'Servicio')
         + '<div class="edan-checks">' + C.saludFlags.map(([k, t]) => '<label class="edan-check"><input type="checkbox" data-edan="secciones.salud.' + i + '.' + k + '"'
@@ -14095,8 +14125,8 @@ ${anexo}`;
       h += '<details class="edan-card edan-plegable"><summary>Comercio y empresas (opcional)</summary><p class="edan-ayuda">Cuántos establecimientos resultaron afectados, por tipo.</p>'
         + '<div class="edan-2col">' + C.comercio.map(([k, t]) => this._eNum('secciones.comercio.' + k + '.afectados', t)).join('') + '</div></details>';
     } else if (p === 7) {
-      h += card('Sugerencias', '<div class="edan-chips">' + C.sugerencias.map(([t, s]) => '<button type="button" class="edan-chip" data-edan-accion="sugerencia" data-texto="'
-        + this._esc(t) + '" data-sector="' + this._esc(s) + '">+ ' + this._esc(t) + '</button>').join('') + '</div>', 'Un toque agrega la fila. Sea específico: 20 kits de alimentación, no "ayuda".');
+      h += card('Sugerencias', '<div class="edan-chips">' + C.sugerencias.map(([t, s, d]) => '<button type="button" class="edan-chip" data-edan-accion="sugerencia" data-texto="'
+        + this._esc(t) + '" data-sector="' + this._esc(s) + '">' + this._dib(d) + '<span>+ ' + this._esc(t) + '</span></button>').join('') + '</div>', 'Un toque agrega la fila. Sea específico: 20 kits de alimentación, no "ayuda".');
       h += card('Necesidades', this._eRepetidor('necesidades', 'Necesidad', i => '<div class="edan-2col">' + this._eTxt('necesidades.' + i + '.sector', 'Sector', { max: 80 })
         + this._eTxt('necesidades.' + i + '.necesidad', 'Necesidad', { max: 200 }) + '</div>'
         + '<div class="edan-2col">' + this._eNum('necesidades.' + i + '.cantidad', 'Cantidad') + this._eTxt('necesidades.' + i + '.unidad', 'Unidad', { max: 40, ph: 'kits, litros…' }) + '</div>'
