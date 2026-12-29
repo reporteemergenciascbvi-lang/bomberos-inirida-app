@@ -21,10 +21,11 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '7.00';
+const APP_VERSION = '7.01';
 // En TODO reporte firma quien lo llenó (ítem 13) y el Comandante de Incidente firma aparte: no se emitió ningún PDF con el esquema viejo, así que no hay papeles que preservar. _firmaLlena ya no distingue por fecha; la constante se conserva solo por paridad con Codigo.gs (misma fecha).
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v7.01: Ahora hay dibujos que ayudan a llenar: en Nuevo incidente (tipo, horas, fotos y daños), en Nueva actividad (toque el dibujo de lo que hicieron), en Asistencia y en EDAN, donde la misma casa muestra cada estado del daño. Lo que se guarda no cambia.',
   'v7.00: En EDAN ya puede imprimir el RUFE en blanco para llenarlo a mano en el lugar: toque "RUFE en blanco", diga cuántas hojas y listo. Trae una guía de una página que explica qué va en cada casilla. Funciona sin señal.',
   'v6.99: En Nuevo incidente, "Siguiente" ya no lo detiene si falta un dato: avanza y le avisa qué quedó pendiente. Lo obligatorio se pide al enviar, y la app lo lleva a lo que falte. "Guardar y salir" ahora está abajo, junto a "Atrás" y "Siguiente". Se quitaron "Ir a otro paso" y los accesos de la primera pantalla.',
   'v6.98: En Nuevo incidente ya puede ir directo a cualquier paso, también sin señal: toque "Ir a otro paso", o en la primera pantalla "Dónde fue" o "Datos del afectado". Si le falta algo, toque "Dejar para después": lo obligatorio solo se pide al enviar. El borrador se guarda aunque solo tenga una cédula, un celular o una firma, y en Inicio dice qué le falta.',
@@ -372,43 +373,68 @@ const PASOS_FORM = [
   { id: 'revisar', titulo: 'Revise y envíe', ayuda: 'Toque cualquier línea para cambiarla.' }
 ];
 const PREGUNTAS_FORM = [
-  { k: 'victimas', q: '¿Hubo personas heridas, fallecidas, desaparecidas o rescatadas?' },
-  { k: 'danos', q: '¿Hubo daños o familias afectadas?' },
-  { k: 'afectado', q: '¿Había un dueño o responsable del lugar?' },
-  { k: 'causa', q: '¿Se conoce o sospecha la causa?' },
-  { k: 'orgs', q: '¿Apoyó otra entidad o persona?' }
+  { k: 'victimas', dib: 'victima', q: '¿Hubo personas heridas, fallecidas, desaparecidas o rescatadas?' },
+  { k: 'danos', dib: 'casa-ave', q: '¿Hubo daños o familias afectadas?' },
+  { k: 'afectado', dib: 'duenio', q: '¿Había un dueño o responsable del lugar?' },
+  { k: 'causa', dib: 'causa', q: '¿Se conoce o sospecha la causa?' },
+  { k: 'orgs', dib: 'orgs', q: '¿Apoyó otra entidad o persona?' }
 ];
 
 /* Paso "¿Qué pasó?": los mismos TIPOS_EVENTO repartidos en grupos, cada uno con una frase que dice
    cuándo marcarlo. Un tipo nuevo tiene que entrar aquí o la prueba de pasos falla. */
+const FOTOS_IDEAS = [['foto-todo', 'Todo el lugar'], ['foto-dano', 'El daño de cerca'], ['foto-equipo', 'La unidad trabajando'], ['foto-queda', 'Cómo quedó'], ['foto-via', 'La entrada o la vía'], ['foto-otra', 'Otra']];
+/* v7.01: dibujo de cada tipo en el formulario. El mapa y las listas siguen con sus pictogramas (_PICTOS). */
+const TIPO_DIBUJO = {
+  'Incendio estructural': 't-estr',
+  'Incendio vehicular': 't-vehi',
+  'Incendio forestal': 't-fore',
+  'Incendio de interfaz': 't-inte',
+  'Incendio en red eléctrica': 't-elec',
+  'Quema prohibida': 't-quem',
+  'Quema controlada': 't-qcon',
+  'Quema de basura o llantas': 't-qres',
+  'Rescate vehicular': 't-rveh',
+  'Rescate en altura': 't-altu',
+  'Rescate acuático': 't-acua',
+  'Búsqueda y rescate': 't-busq',
+  'Primeros auxilios': 't-paux',
+  'Traslado': 't-tras',
+  'Atención de árbol caído': 't-arbo',
+  'Atención de abejas / avispas': 't-abej',
+  'Rescate animal': 't-anim',
+  'Inundación / desastre natural': 't-inun',
+  'Colapso estructural': 'casa-des',
+  'Materiales peligrosos (MATPEL)': 't-matp',
+  'Otra': 'act-otra'
+};
 const GRUPOS_TIPO = [
-  { titulo: 'Incendio', ej: 'Casa, vehículo, monte, cables', tipos: {
+  { titulo: 'Incendio', dib: 't-estr', ej: 'Casa, vehículo, monte, cables', tipos: {
     'Incendio estructural': 'Casa, local, bodega u otra construcción.',
     'Incendio vehicular': 'Carro, moto, lancha u otro vehículo.',
     'Incendio forestal': 'Monte, rastrojo, pasto o sabana, sin nadie que lo controle.',
     'Incendio de interfaz': 'Fuego de monte que llega a las casas o las amenaza.',
     'Incendio en red eléctrica': 'Transformador, cable, poste o lonchera.' } },
-  { titulo: 'Quema', ej: 'De vegetación, basura o llantas', tipos: {
+  { titulo: 'Quema', dib: 'monte', ej: 'De vegetación, basura o llantas', tipos: {
     'Quema prohibida': 'Vegetación, sin permiso y de menos de 1 hectárea.',
     'Quema controlada': 'Con permiso y vigilada por quien la prendió.',
     'Quema de basura o llantas': 'Basura, llantas u otros residuos.' } },
-  { titulo: 'Accidente o rescate de personas', ej: 'Choque, río, altura, persona extraviada', tipos: {
+  { titulo: 'Accidente o rescate de personas', dib: 't-rveh', ej: 'Choque, río, altura, persona extraviada', tipos: {
     'Rescate vehicular': 'Choque, volcamiento u otro accidente de tránsito.',
     'Rescate en altura': 'Persona en un árbol, torre, techo o andamio.',
     'Rescate acuático': 'Persona en río, caño, laguna o piscina.',
     'Búsqueda y rescate': 'Persona extraviada o desaparecida.' } },
-  { titulo: 'Atención de salud', ej: 'Primeros auxilios, traslado', tipos: {
+  { titulo: 'Atención de salud', dib: 't-paux', ej: 'Primeros auxilios, traslado', tipos: {
     'Primeros auxilios': 'Se atendió en el lugar a una persona herida o enferma.',
     'Traslado': 'Se llevó a una persona al hospital u otro sitio.' } },
-  { titulo: 'Animales y árboles', ej: 'Abejas, árbol caído, animal en riesgo', tipos: {
+  { titulo: 'Animales y árboles', dib: 't-arbo', ej: 'Abejas, árbol caído, animal en riesgo', tipos: {
     'Atención de árbol caído': 'Sobre una vía, casa o cable, o a punto de caer.',
     'Atención de abejas / avispas': 'Enjambre o panal.',
     'Rescate animal': 'Animal atrapado, herido o en riesgo.' } },
-  { titulo: 'Desastre o materiales peligrosos', ej: 'Inundación, vendaval, gas, colapso', tipos: {
+  { titulo: 'Desastre o materiales peligrosos', dib: 't-inun', ej: 'Inundación, vendaval, gas, colapso', tipos: {
     'Inundación / desastre natural': 'Inundación, creciente, vendaval o deslizamiento.',
     'Colapso estructural': 'Se cayó una construcción o parte de ella.',
     'Materiales peligrosos (MATPEL)': 'Fuga o derrame de gas, combustible o químicos.' } },
-  { titulo: 'Otra cosa', ej: 'Solo si no está en ningún grupo', tipos: {
+  { titulo: 'Otra cosa', dib: 'act-otra', ej: 'Solo si no está en ningún grupo', tipos: {
     'Otra': 'Escriba abajo cuál fue.' } }
 ];
 /* Palabras del relato que apuntan a un tipo concreto. Solo preguntan en la revisión. */
@@ -2273,7 +2299,7 @@ const app = {
     document.getElementById('f_municipio').value = 'Inírida';
     document.getElementById('f_comandante_estacion').value = NOMBRE_ESTACION;
     document.querySelectorAll('.foto-slot').forEach((slot, i) => {
-      slot.innerHTML = `<span class="icono"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span><span>Foto ${i+1}</span>`;
+      slot.innerHTML = this._fotoVacia(i);
       slot.classList.remove('con-foto');
     });
     this.limpiarFirma('firmaAfectado');
@@ -2294,17 +2320,19 @@ const app = {
   inicializarCheckboxes() {
     const clasif = document.getElementById('checkboxClasificacion');
     clasif.innerHTML = GRUPOS_TIPO.map(g => `
-      <details class="tipo-grupo"><summary><span><b>${app._esc(g.titulo)}</b><small>${app._esc(g.ej)}</small></span><span class="tipo-cuenta"></span></summary>
+      <details class="tipo-grupo"><summary>${app._dib(g.dib)}<span><b>${app._esc(g.titulo)}</b><small>${app._esc(g.ej)}</small></span><span class="tipo-cuenta"></span></summary>
       <div class="tipo-lista">${Object.keys(g.tipos).map(t => `
       <label class="checkbox-card">
         <input type="checkbox" value="${app._esc(t)}" data-grupo="clasificacion">
-        <span><b>${app._esc(ETIQUETA_TIPO[t] || t)}</b><small>${app._esc(g.tipos[t])}</small></span>
+        ${app._dib(TIPO_DIBUJO[t] || 'act-otra')}<span><b>${app._esc(ETIQUETA_TIPO[t] || t)}</b><small>${app._esc(g.tipos[t])}</small></span>
       </label>`).join('')}</div></details>
     `).join('');
     // v6.77: marcar o desmarcar un tipo de fuego en vegetación despliega (o recoge) su apartado.
     clasif.addEventListener('change', (ev) => {
       if (ev.target && ev.target.matches('[data-grupo="clasificacion"]')) { this._actualizarSeccionVegetal(); this._pintarTiposElegidos(); }
     });
+
+    this._actPintarTipos();
 
     const causas = document.getElementById('checkboxCausas');
     causas.innerHTML = CAUSAS.map(c => `
@@ -2894,6 +2922,8 @@ const app = {
     document.getElementById('inputFotoGaleria').addEventListener('change', handler);
   },
 
+  _fotoVacia(i) { const f = FOTOS_IDEAS[i] || FOTOS_IDEAS[5]; return this._dib(f[0]) + '<span>' + f[1] + '</span>'; },
+
   _pintarFotoSlot(slot, src) {
     const slotEl = document.querySelector(`.foto-slot[data-foto="${slot}"]`);
     if (!slotEl) return;
@@ -2981,7 +3011,7 @@ const app = {
     }
     this.fotosTemp[slot] = null;
     const slotEl = document.querySelector(`.foto-slot[data-foto="${slot}"]`);
-    slotEl.innerHTML = `<span class="icono"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span><span>Foto ${slot+1}</span>`;
+    slotEl.innerHTML = this._fotoVacia(slot);
     slotEl.classList.remove('con-foto');
     this.actualizarProgreso();
   },
@@ -4032,7 +4062,7 @@ const app = {
     // tengan foto), si no quedan visibles las del reporte anterior.
     this.fotosTemp = [null, null, null, null, null, null];
     document.querySelectorAll('.foto-slot').forEach((slot, i) => {
-      slot.innerHTML = `<span class="icono"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span><span>Foto ${i+1}</span>`;
+      slot.innerHTML = this._fotoVacia(i);
       slot.classList.remove('con-foto');
     });
     (r.fotos || []).forEach((f, i) => {
@@ -4383,7 +4413,7 @@ const app = {
 
   _pasosPintarPreguntas() {
     document.getElementById('pasoPreguntas').innerHTML = PREGUNTAS_FORM.map(p =>
-      '<div class="paso-preg" id="preg_' + p.k + '"><p id="pregt_' + p.k + '">' + this._esc(p.q) + '</p>' + (this._pasosSug[p.k] ? '<small class="paso-sug">Marcado por el tipo de incidente. Cámbielo si no fue así.</small>' : '') + '<div role="group" aria-labelledby="pregt_' + p.k + '">'
+      '<div class="paso-preg" id="preg_' + p.k + '"><p id="pregt_' + p.k + '" class="con-dib">' + this._dib(p.dib) + '<span>' + this._esc(p.q) + '</span></p>' + (this._pasosSug[p.k] ? '<small class="paso-sug">Marcado por el tipo de incidente. Cámbielo si no fue así.</small>' : '') + '<div role="group" aria-labelledby="pregt_' + p.k + '">'
       + [['si', 'Sí'], ['no', 'No']].map(o => '<button type="button" data-k="' + p.k + '" data-v="' + o[0] + '" aria-pressed="' + (this._pasosResp[p.k] === o[0]) + '" onclick="app._pasosResponder(this)">' + o[1] + '</button>').join('')
       + '</div></div>').join('');
   },
@@ -9488,11 +9518,29 @@ ${anexo}`;
     this._actPintar();
   },
 
+  /* v7.01: el tipo se toca en un dibujo. El <select> sigue siendo el dueño del dato (borradores, «usar la última»). */
+  _ACT_DIBUJOS: { 'Acompañamiento': 'act-acomp', 'Capacitación': 'act-capac', 'Entrenamiento': 'act-entren', 'Simulacro': 'act-simul', 'Inspección': 'act-inspe', 'Jornada comunitaria': 'act-jorn', 'Pernotar': 'act-pern', 'Bomberitos Junior': 'act-junior', 'Arreglos / Reparaciones (institución)': 'act-arreg', 'Otra': 'act-otra' },
+  _ACT_FOTO_DIB: { inicio: 'asi-ini', medio: 'asi-med', fin: 'asi-fin', f4: 'foto-equipo', f5: 'foto-todo', f6: 'foto-otra' },
+  _actPintarTipos() {
+    const sel = document.getElementById('actTipo'), caja = document.getElementById('actTipos');
+    if (!sel || !caja) return;
+    sel.classList.add('dib-dueno');   // la lista solo se esconde cuando ya están los dibujos
+    caja.innerHTML = [...sel.options].filter(o => o.value).map(o => '<button type="button" data-t="' + this._esc(o.value) + '" aria-pressed="' + (sel.value === o.value) + '" onclick="app._actElegirTipo(this)">'
+      + this._dib(this._ACT_DIBUJOS[o.value] || 'act-otra') + '<span>' + this._esc(o.value) + '</span></button>').join('');
+  },
+  _actElegirTipo(btn) {
+    const sel = document.getElementById('actTipo');
+    sel.value = btn.dataset.t;
+    [...btn.parentElement.children].forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+  },
+
   _actPintar() {
+    this._actPintarTipos();
     Object.keys(this._ACT_FOTOS).forEach(k => {
       const el = document.getElementById(this._ACT_FOTOS[k]), f = this._actFotos[k];
       if (el) el.innerHTML = f ? '<img src="' + this._esc(f) + '" alt="" style="width:100%;height:100%;object-fit:cover;">'
-        : '<span style="font-size:20px;"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg></span>';
+        : '<span class="act-foto-vacia">' + this._dib(this._ACT_FOTO_DIB[k]) + '</span>';
       if (!el) return;
       let quitar = el.parentNode.querySelector('.act-quitar-foto');
       if (!quitar) { quitar = document.createElement('button'); quitar.type = 'button'; quitar.className = 'act-quitar-foto'; quitar.textContent = 'Quitar'; quitar.onclick = () => { this._actFotos[k] = null; this._actPintar(); }; el.after(quitar); }
@@ -9657,6 +9705,7 @@ ${anexo}`;
   /* El que se ve: el campo escondido no se puede enfocar ni mostrar. */
   _campoVisible(id) {
     const el = document.getElementById(id);
+    if (el && el.classList && el.classList.contains('dib-dueno')) return el.parentElement;
     return el && el.classList && el.classList.contains('h24-dueno') ? el.previousElementSibling.querySelector('[data-h24="hora"]') : el;
   },
 
@@ -10570,7 +10619,9 @@ ${anexo}`;
       : n ? [0, dia + ': ya está guardado con ' + (n === 1 ? 'una unidad' : n + ' unidades') + '. Lo que cambie aquí lo corrige.']
       : new Date(f + 'T12:00:00').getDay() ? [1, 'Ojo: ' + dia + ' no es domingo. Si lo guarda, cuenta como uno más y se duplican las horas de quienes deben.']
       : [0, dia + ': todavía no está registrado.'];
-    cont.innerHTML = '<p class="' + (ojo ? 'aviso-ambar' : 'asi-estado') + '">' + app._esc(estado) + '</p><div id="asistCuenta" class="asi-cuenta"></div>'
+    cont.innerHTML = '<p class="' + (ojo ? 'aviso-ambar' : 'asi-estado') + '">' + app._esc(estado) + '</p>'
+      + (lista.length ? '<ul class="asi-clave">' + [['pres', 'Presente', 'vino.'], ['exc', 'Excusa', 'no vino, pero avisó el motivo.'], ['fal', 'Falta', 'no vino ni avisó.']].map(x => '<li><span class="asi-c-' + x[0] + '">' + this._dib('asi-' + x[0]).replace('class="dib"', 'class="dib" style="color:inherit"') + '</span><span><b>' + x[1] + ':</b> ' + x[2] + '</span></li>').join('') + '</ul>' : '')
+      + '<div id="asistCuenta" class="asi-cuenta"></div>'
       + (lista.length ? lista.map(([k, p]) => {
           const c = this._catRango(p.rango), titulo = c !== previa ? '<h4 class="ops-roster-heading asi-rango">' + this._ROTULOS_CAT[c] + ' (' + conteo[c] + ')</h4>' : '';
           previa = c;
@@ -12197,6 +12248,10 @@ ${anexo}`;
     'Colapso estructural': 'clas-colapso',
     'Otra': 'clas-otra'
   },
+  /* v7.01: dibujo de ayuda (los símbolos dib-* de index.html). Va siempre junto a su texto. */
+  _dib(id) {
+    return '<svg class="dib" viewBox="0 0 48 40" aria-hidden="true" focusable="false"><use href="#dib-' + id + '" xlink:href="#dib-' + id + '"></use></svg>';
+  },
   _pictoId(clasificacionArr) {
     const arr = Array.isArray(clasificacionArr) ? clasificacionArr : [];
     for (const t of arr) { if (typeof t === 'string' && Object.prototype.hasOwnProperty.call(this._PICTOS, t)) return this._PICTOS[t]; }
@@ -13022,8 +13077,9 @@ ${anexo}`;
     const caja = document.getElementById('asistFotos');
     if (!caja) return;
     caja.innerHTML = Object.entries({ inicio: 'Inicio', medio: 'Intermedio', fin: 'Final', f4: 'Foto 4', f5: 'Foto 5', f6: 'Foto 6' }).map(([k, t]) => {
+      const dibujo = { inicio: 'asi-ini', medio: 'asi-med', fin: 'asi-fin' }[k] || 'foto-otra';
       const nueva = this._asistFotos[k], src = nueva || this._asistFotosYa[k];
-      return '<label class="asi-foto' + (nueva ? ' nueva' : '') + '">' + (src ? '<img alt="" src="' + app._esc(src) + '">' : '<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor"><path d="M3 8h4l2-3h6l2 3h4v12H3z"/><circle cx="12" cy="14" r="4"/></svg>')
+      return '<label class="asi-foto' + (nueva ? ' nueva' : '') + '">' + (src ? '<img alt="" src="' + app._esc(src) + '">' : this._dib(dibujo))
         + '<span>' + t + (nueva ? ': por subir' : src ? ': guardada' : '') + '</span><input type="file" accept="image/*" data-k="' + k + '" onchange="app._fotoAsistencia(this.dataset.k,this)"></label>';
     }).join('');
   },
@@ -13893,28 +13949,33 @@ ${anexo}`;
       + '<input type="text" inputmode="decimal" data-tipo="dec" data-edan="' + ruta + '" value="' + this._esc(v == null ? '' : v) + '" placeholder="0">'
       + (ayuda ? '<p class="edan-ayuda">' + this._esc(ayuda) + '</p>' : '') + '</div>';
   },
-  _eCont(ruta, etiqueta, ayuda, recalc) {
+  _eCont(ruta, etiqueta, ayuda, recalc, dibujo) {
     const v = this._edanNumero(this._edanGet(ruta));
     const rc = recalc ? ' data-recalc="1"' : '';
-    return '<div class="edan-campo"><label>' + this._esc(etiqueta) + '</label><div class="edan-cont">'
+    return '<div class="edan-campo"><label' + (dibujo ? ' class="con-dib">' + this._dib(dibujo) : '>') + '<span>' + this._esc(etiqueta) + '</span></label><div class="edan-cont">'
       + '<button type="button" data-edan-accion="menos" data-ruta="' + ruta + '"' + rc + ' aria-label="Restar uno">−</button>'
       + '<input type="text" inputmode="numeric" data-tipo="num" data-edan="' + ruta + '"' + rc + ' value="' + v + '" aria-label="' + this._esc(etiqueta) + '">'
       + '<button type="button" data-edan-accion="mas" data-ruta="' + ruta + '"' + rc + ' aria-label="Sumar uno">+</button></div>'
       + (ayuda ? '<p class="edan-ayuda">' + this._esc(ayuda) + '</p>' : '') + '</div>';
   },
-  // Control segmentado. opciones = [[valor, marca, clase]]. Texto SIEMPRE visible + marca de forma.
-  _eSeg(ruta, opciones, etiqueta, conActual) {
+  // Control segmentado. opciones = [[valor, marca, clase, corto, dibujo]]. Texto SIEMPRE visible + dibujo o marca de forma.
+  _eSeg(ruta, opciones, etiqueta, conActual, dibujo) {
+    const dibs = opciones.some(o => o[4]);
     const v = this._edanGet(ruta) || '';
-    return '<div class="edan-campo">' + (etiqueta ? '<label' + (conActual ? ' class="edan-titulo-item"' : '') + '>' + this._esc(etiqueta)
+    return '<div class="edan-campo">' + (etiqueta ? '<label' + (conActual ? ' class="edan-titulo-item' + (dibujo ? ' con-dib' : '') + '"' : '') + '>' + (dibujo ? this._dib(dibujo) : '') + '<span>' + this._esc(etiqueta) + '</span>'
       + (conActual ? ' <span class="edan-seg-actual">' + this._esc(v || 'No evaluado') + '</span>' : '') + '</label>' : '')
-      + '<div class="edan-seg cols-' + opciones.length + '" role="group">'
-      + opciones.map(([val, marca, cls, corto]) => '<button type="button" class="' + (cls || '') + '" data-edan-accion="opcion" data-ruta="' + ruta
+      + '<div class="edan-seg cols-' + opciones.length + (dibs ? ' con-dib' : '') + '" role="group">'
+      + opciones.map(([val, marca, cls, corto, dib]) => '<button type="button" class="' + (cls || '') + '" data-edan-accion="opcion" data-ruta="' + ruta
         + '" data-valor="' + this._esc(val) + '" aria-pressed="' + (v === val ? 'true' : 'false') + '">'
-        + (marca ? '<span class="m" aria-hidden="true">' + marca + '</span>' : '') + '<span>' + this._esc(corto || val) + '</span></button>').join('')
+        + (dib ? this._dib(dib) : marca ? '<span class="m" aria-hidden="true">' + marca + '</span>' : '') + '<span>' + this._esc(corto || val) + '</span></button>').join('')
       + '</div></div>';
   },
   _EDAN_ESTADOS: [['Sin daño', '✓', 'e-ok'], ['Uso restringido', '!', 'e-res', 'Restringido'], ['Averiado', '▲', 'e-ave'], ['Fuera de servicio', '⊘', 'e-fds'], ['Destruido', '✕', 'e-des']],
-  _eSemaforo(ruta, etiqueta) { return this._eSeg(ruta, this._EDAN_ESTADOS, etiqueta, true); },
+  _EDAN_CASAS: { 'Sin daño': 'casa-ok', 'Uso restringido': 'casa-res', 'Averiado': 'casa-ave', 'Fuera de servicio': 'casa-fds', 'Destruido': 'casa-des' },
+  // Edificaciones: la misma casa en cada estado. Servicios: la marca de siempre, y el dibujo es el del servicio.
+  _eSemaforo(ruta, etiqueta, casas, dibujo) {
+    return this._eSeg(ruta, casas ? this._EDAN_ESTADOS.map(e => [e[0], e[1], e[2], e[3], this._EDAN_CASAS[e[0]]]) : this._EDAN_ESTADOS, etiqueta, true, dibujo);
+  },
 
   _EDAN_CAT: {
     edificaciones: [['alcaldia', 'Alcaldía / sede de gobierno'], ['educativos', 'Centros educativos'], ['icbf', 'Hogares ICBF / CDI'], ['cultura', 'Centros culturales'],
@@ -14004,27 +14065,27 @@ ${anexo}`;
         'Solo datos verificados. Afectado: sufrió daño o pérdida. Damnificado: perdió su vivienda o sus medios de vida.');
       h = this._edanHtmlAvisos(3) + h;
     } else if (p === 4) {
-      h += card('Vivienda urbana', this._eCont('vivUrbAveriadas', 'Averiadas') + this._eCont('vivUrbDestruidas', 'Destruidas'));
-      h += card('Vivienda rural', this._eCont('vivRurAveriadas', 'Averiadas') + this._eCont('vivRurDestruidas', 'Destruidas'));
-      h += card('Edificaciones públicas', C.edificaciones.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.edificaciones.' + k + '.estado', t)
+      h += card('Vivienda urbana', this._eCont('vivUrbAveriadas', 'Averiadas', '', false, 'casa-ave') + this._eCont('vivUrbDestruidas', 'Destruidas', '', false, 'casa-des'));
+      h += card('Vivienda rural', this._eCont('vivRurAveriadas', 'Averiadas', '', false, 'casa-ave') + this._eCont('vivRurDestruidas', 'Destruidas', '', false, 'casa-des'));
+      h += card('Edificaciones públicas', C.edificaciones.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.edificaciones.' + k + '.estado', t, true)
         + this._eTxt('secciones.edificaciones.' + k + '.nota', 'Nota (opcional)', { max: 300 }) + '</div>').join(''),
         'Toque el estado que vio. Tocar de nuevo el mismo lo deja como "No evaluado".');
       h += this._eFotos('vivienda', 'Fotos de viviendas y edificaciones', 'Fachadas y daños visibles. Evite fotos de personas: no hacen falta para el EDAN.');
     } else if (p === 5) {
-      h += card('Servicios esenciales', C.servicios.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.servicios.' + k + '.estado', t)
+      h += card('Servicios esenciales', C.servicios.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.servicios.' + k + '.estado', t, false, 's-' + k)
         + '<div class="edan-2col">' + this._eNum('secciones.servicios.' + k + '.familiasSin', 'Familias sin servicio') + this._eNum('secciones.servicios.' + k + '.personasSin', 'Personas sin servicio') + '</div>'
         + this._eTxt('secciones.servicios.' + k + '.descripcion', 'Descripción del daño', { max: 500 })
         + this._eTxt('secciones.servicios.' + k + '.recuperacion', 'Tiempo estimado de recuperación', { max: 120 }) + '</div>').join(''));
       h += card('Vías', this._eRepetidor('vias', 'Tramo', i => this._eTxt('secciones.vias.' + i + '.tramo', 'Tramo o vía', { max: 200 })
-        + this._eSeg('secciones.vias.' + i + '.estado', [['Habilitada', '✓', 'e-ok'], ['Paso restringido', '!', 'e-res'], ['Cerrada', '✕', 'e-des']], 'Estado')
+        + this._eSeg('secciones.vias.' + i + '.estado', [['Habilitada', '✓', 'e-ok', '', 'via-ok'], ['Paso restringido', '!', 'e-res', '', 'via-res'], ['Cerrada', '✕', 'e-des', '', 'via-cer']], 'Estado')
         + this._eSeg('secciones.vias.' + i + '.pasoMaquina', [['SI', '', 'e-ok'], ['NO', '', 'e-des']], '¿Entra la máquina de bomberos?')
         + this._eTxt('secciones.vias.' + i + '.comentario', 'Comentario', { max: 300 }), 'Agregar tramo'));
-      h += card('Transporte', C.transporte.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.transporte.' + k + '.estado', t)
+      h += card('Transporte', C.transporte.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.transporte.' + k + '.estado', t, false, 's-' + k)
         + this._eTxt('secciones.transporte.' + k + '.descripcion', 'Descripción', { max: 300 }) + '</div>').join(''),
         'En Inírida el fluvial y el aéreo son vitales.');
       h += card('Telecomunicaciones', C.telecom.map(([k, t]) => '<div class="edan-bloque">' + this._eSemaforo('secciones.telecom.' + k + '.estado', t) + '</div>').join(''));
       h += card('Instalaciones de salud', this._eRepetidor('salud', 'Instalación', i => this._eTxt('secciones.salud.' + i + '.nombre', 'Nombre', { max: 200 })
-        + this._eSeg('secciones.salud.' + i + '.servicio', [['En servicio', '✓', 'e-ok'], ['Uso restringido', '!', 'e-res', 'Restringido'], ['Fuera de servicio', '⊘', 'e-fds']], 'Servicio')
+        + this._eSeg('secciones.salud.' + i + '.servicio', [['En servicio', '✓', 'e-ok', '', 'casa-ok'], ['Uso restringido', '!', 'e-res', 'Restringido', 'casa-res'], ['Fuera de servicio', '⊘', 'e-fds', '', 'casa-fds']], 'Servicio')
         + '<div class="edan-checks">' + C.saludFlags.map(([k, t]) => '<label class="edan-check"><input type="checkbox" data-edan="secciones.salud.' + i + '.' + k + '"'
           + (this._edanGet('secciones.salud.' + i + '.' + k) ? ' checked' : '') + '><span>' + this._esc(t) + '</span></label>').join('') + '</div>', 'Agregar instalación'));
       h += this._eFotos('lineas', 'Fotos de vías y servicios', 'Vías cortadas, postes caídos, daños en acueducto o muelle.');
@@ -14239,7 +14300,7 @@ ${anexo}`;
       + (x[lista].length < 4 ? '<button type="button" class="edan-btn-agregar" data-edan-accion="filaHogar" data-k="' + k + '" data-lista="' + lista + '">+ ' + mas + '</button>' : '');
     return '<div class="edan-persona-editor" id="edanHogarEditor">'
       + this._eSel(r + 'tipoBien', 'Tipo de bien', C.bien)
-      + this._eSeg(r + 'estado', [['Habitable', '✓', 'e-ok'], ['Averiado', '▲', 'e-ave'], ['No habitable', '⊘', 'e-fds'], ['Destruido', '✕', 'e-des'], ['No informa', '?', '']], 'Estado del bien')
+      + this._eSeg(r + 'estado', [['Habitable', '✓', 'e-ok', '', 'casa-ok'], ['Averiado', '▲', 'e-ave', '', 'casa-ave'], ['No habitable', '⊘', 'e-fds', '', 'casa-fds'], ['Destruido', '✕', 'e-des', '', 'casa-des'], ['No informa', '?', '', '', 'casa-ni']], 'Estado del bien')
       + this._eSel(r + 'tenencia', 'Forma de tenencia', C.tenencia)
       + this._eSeg(r + 'zona', [['URBANO', '', '', 'Urbano'], ['RURAL', '', '', 'Rural']], 'Ubicación')
       + this._eTxt(r + 'corregimiento', 'Corregimiento (si aplica)', { max: 120 }) + this._eTxt(r + 'sector', 'Vereda, sector o barrio', { max: 200 }) + this._eTxt(r + 'direccion', 'Dirección', { max: 300 })
