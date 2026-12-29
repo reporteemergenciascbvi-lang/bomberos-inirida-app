@@ -21,10 +21,11 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // Video-tutorial: enlace que Jeferson grabará. Hasta que exista, URL_TUTORIAL_VIDEO
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
-const APP_VERSION = '6.97';
+const APP_VERSION = '6.98';
 // En TODO reporte firma quien lo llenó (ítem 13) y el Comandante de Incidente firma aparte: no se emitió ningún PDF con el esquema viejo, así que no hay papeles que preservar. _firmaLlena ya no distingue por fecha; la constante se conserva solo por paridad con Codigo.gs (misma fecha).
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
+  'v6.98: En Nuevo incidente ya puede ir directo a cualquier paso, también sin señal: toque "Ir a otro paso", o en la primera pantalla "Dónde fue" o "Datos del afectado". Si le falta algo, toque "Dejar para después": lo obligatorio solo se pide al enviar. El borrador se guarda aunque solo tenga una cédula, un celular o una firma, y en Inicio dice qué le falta.',
   'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial y ahora también se guarda si la agregás o la cambiás al editar un reporte ya enviado (antes esa firma se perdía al editar). En "Ver" el reporte muestra por separado la firma de quien llenó el reporte y la del Comandante de Incidente, para no confundirlos. Quien llena el reporte sigue firmando en el item 13. El PDF oficial y la página de verificación del QR ya no dicen «Comandante» en ningún reporte: todos muestran «quien llenó el reporte» y, aparte, el Comandante de Incidente (⭐) — como aún no se había emitido ningún documento con el formato anterior, se unificó también en los reportes viejos.',
   'v6.96: Al editar un reporte ya numerado, si un nombre de personal es de la base pero quedó mal escrito (con grado o sin apellido), la app pide corregirlo antes de guardar; antes lo dejaba pasar y salía repetido en Operatividad. Un retirado o alguien de otra institución, que no está en la base, sigue pasando sin trabar.',
   'v6.95: Los nombres de personal salen solo de la base, en reportes y en actividades: si alguien no aparece, elijalo de la lista o corrija como esta escrito. Las personas nuevas las registra un administrador en el Panel, pestana Personal.',
@@ -1785,6 +1786,7 @@ const app = {
     lista.innerHTML = visibles.map(r => {
       const tipos = (r.clasificacion || []).slice(0, 2).join(', ') || 'Sin clasificar';
       const fecha = new Date(r.fechaCreacion).toLocaleDateString('es-CO', { day: '2-digit', month: 'short' }) + ', ' + this._fechaHora24(r.fechaCreacion).slice(-5);
+      const falta = r.estado === 'borrador' && !r.consecutivo ? this._faltaBorrador(r) : '';
       // v6.44 (I5): consecutivo y clasificación llegan del servidor (listarMisReportes) —
       // el consecutivo lo arma el backend con un prefijo que MANDA EL CLIENTE. Nada
       // que venga de otra persona va crudo a innerHTML.
@@ -1793,7 +1795,7 @@ const app = {
           <div class="info">
             <div class="consec">${this._esc(r.consecutivo || 'Sin asignar')}</div>
             <div class="desc">${this._pictoSvg(r.clasificacion)} ${this._esc(tipos)}</div>
-            <div class="fecha">${fecha}</div>${r._edicion && this.puedeEditarReporte(r).permitido ? '<div class="sin-enviar">Tiene cambios sin enviar</div>' : ''}
+            <div class="fecha">${fecha}</div>${r._edicion && this.puedeEditarReporte(r).permitido ? '<div class="sin-enviar">Tiene cambios sin enviar</div>' : ''}${falta ? '<div class="sin-enviar">Le falta: ' + this._esc(falta) + '</div>' : ''}
           </div>
           <span class="badge ${this._esc(r.estado)}">${this.etiquetaEstado(r.estado)}</span>
         </div>`;
@@ -3059,6 +3061,7 @@ const app = {
       if (dibujando && tieneFirma) {
         const tipo = this._firmaTipo(canvasId);
         this.firmas[tipo] = canvas.toDataURL('image/png');
+        this._programarAutoguardado();   // dibujar no dispara 'input': la firma quedaba sin guardar
       }
       dibujando = false;
     };
@@ -4150,6 +4153,7 @@ const app = {
   _pasosResp: {},
   _pasosSug: {},
   _paso: 'tipo',
+  _pasoSuelto: '',   // paso que depende de "¿Qué más hubo?" abierto sin haber respondido Sí
 
   _pasosIniciar() {
     const r = this.reporteActual || {};
@@ -4159,6 +4163,7 @@ const app = {
       this._pasosResp = Object.assign({}, g.resp);
       this._pasosSug = Object.assign({}, g.sug);
       this._paso = g.paso || 'tipo';
+      this._pasoSuelto = PASOS_FORM.some(p => p.id === this._paso && p.si && this._pasosResp[p.si] !== 'si') ? this._paso : '';
       this._pasoVolver = false;
     }
     let completo = false;
@@ -4195,7 +4200,57 @@ const app = {
     }
   },
 
-  _pasosLista() { return PASOS_FORM.filter(p => !p.si || this._pasosResp[p.si] === 'si'); },
+  _pasosLista() { return PASOS_FORM.filter(p => !p.si || this._pasosResp[p.si] === 'si' || p.id === this._pasoSuelto); },
+
+  /* Al salir de un paso abierto sin haber respondido Sí: con datos queda en Sí; vacío, como si no se hubiera abierto. */
+  _pasosSoltar(id) {
+    const p = PASOS_FORM.find(x => x.id === this._pasoSuelto);
+    if (!p || id === p.id) return;
+    this._pasoSuelto = '';
+    if (this._pasoTieneDatos(p.si, this.leerFormulario())) {
+      this._pasosResp[p.si] = 'si';
+      delete this._pasosSug[p.si];
+      this._pasosPintarPreguntas();
+    } else if (p.si === 'victimas') this._pasoVaciar('victimas');   // la tarjeta en blanco que se abre sola
+  },
+
+  /* Ir a cualquier paso sin llenar los anteriores. En el lugar se toma lo urgente; lo demás se pide al enviar. */
+  _pasosIrLibre(id) {
+    const p = PASOS_FORM.find(x => x.id === id);
+    if (!p) return;
+    this._pasosSoltar(id);
+    this._pasoVolver = false;
+    if (p.si && this._pasosResp[p.si] !== 'si') this._pasoSuelto = id;
+    this._pasosIr(id);
+    clearTimeout(this._tAutoguardar);
+    return this._autoguardarBorrador();
+  },
+
+  _pasosDejar() {
+    const lista = this._pasosLista(), sig = lista[lista.findIndex(p => p.id === this._paso) + 1];
+    this._pasosIr(this._pasoVolver || !sig ? 'revisar' : sig.id);
+    clearTimeout(this._tAutoguardar);
+    return this._autoguardarBorrador();
+  },
+
+  _pasosAbrirLista(abrir) {
+    const caja = document.getElementById('pasosLista'), btn = document.getElementById('btnPasosLista');
+    if (abrir) this._pasosPintarLista();
+    caja.hidden = !abrir;
+    btn.setAttribute('aria-expanded', String(!!abrir));
+    if (abrir) window.scrollTo(0, 0);
+  },
+
+  _pasosPintarLista() {
+    const r = this.leerFormulario(), res = this._pasosResumen(r);
+    document.getElementById('pasosLista').innerHTML = PASOS_FORM.filter(p => p.id !== 'revisar').map(p => {
+      const no = p.si && this._pasosResp[p.si] === 'no', activo = !p.si || this._pasosResp[p.si] === 'si';
+      const falta = activo && !r.consecutivo && this._pasosFaltantes(p.id, r).length > 0;
+      const dice = res[p.id] || (p.si && this._pasoTieneDatos(p.si, r) ? 'Con datos' : no ? 'Respondió No' : 'Sin llenar');
+      return '<button type="button" data-p="' + p.id + '"' + (p.id === this._paso ? ' aria-current="step"' : '') + ' onclick="app._pasosIrLibre(this.dataset.p)"><span>' + this._esc(p.titulo)
+        + (falta ? ' <em>Falta</em>' : '') + '</span><b>' + this._esc(dice) + '</b></button>';
+    }).join('') + '<button type="button" data-p="revisar" onclick="app._pasosIrLibre(this.dataset.p)"><span>Al terminar</span><b>Revisar y enviar</b></button>';
+  },
 
   /* Al llegar a "¿Qué más hubo?" deja en Sí lo que el tipo ya dice. Si cambió el tipo, retira la
      sugerencia que nadie confirmó. Lo que la unidad respondió no se toca. */
@@ -4240,12 +4295,17 @@ const app = {
   },
 
   _pasosIr(id) {
+    this._pasosSoltar(id);
+    this._pasosAbrirLista(false);
+    document.getElementById('pasoLuego').hidden = true;
     if (id === 'aplica') this._pasosSugerir();
     const lista = this._pasosLista();
     const paso = lista.find(p => p.id === id) || lista.find(p => p.id === 'aplica');
     this._paso = paso.id;
     this._pasoDesde = Date.now();
     const f = document.getElementById('pantallaForm');
+    // El encabezado crece cuando el título baja de línea: la barra con "Ir a otro paso" debe quedar debajo, no escondida.
+    try { f.style.setProperty('--alto-cab', (document.getElementById('header').offsetHeight || 64) + 'px'); } catch (e) {}
     f.querySelectorAll('[data-paso]').forEach(e => e.classList.toggle('paso-no', e.dataset.paso !== paso.id));
     f.querySelectorAll('.seccion-form:not([data-paso])').forEach(s =>
       s.classList.toggle('paso-no', !s.querySelector('[data-paso="' + paso.id + '"]')));
@@ -4271,7 +4331,7 @@ const app = {
     window.scrollTo(0, 0);
     try { document.getElementById('pasoTitulo').focus({ preventScroll: true }); } catch (e) {}
     // Al volver a mostrarse, el recuadro de firma cambia de tamaño y se borra: se repinta lo guardado.
-    if (paso.id === 'firma' || paso.id === 'afectado') requestAnimationFrame(() => requestAnimationFrame(() => this.redibujarFirmasGuardadas()));
+    if (paso.id === 'firma' || paso.id === 'afectado' || paso.id === 'equipo') requestAnimationFrame(() => requestAnimationFrame(() => this.redibujarFirmasGuardadas()));
   },
 
   _pasosBarra() {
@@ -4293,7 +4353,8 @@ const app = {
     return b ? b.dataset.paso : 'tipo';
   },
 
-  _pasosFaltantes(id, r) {
+  _pasosFaltantes(id, r, resp) {
+    const g = resp || this._pasosResp;
     const f = [];
     if (id === 'tipo' && !r.clasificacion.length && !r.clasificacionOtra.trim()) f.push(['checkboxClasificacion', 'marcar el tipo de incidente']);
     if (id === 'cuando' && !r.fechaLlamada) f.push(['f_fecha_llamada', 'la fecha de la llamada']);
@@ -4304,25 +4365,47 @@ const app = {
     if (id === 'equipo' && this._faltaEstrella(r)) f.push(['tablaRecursos', 'marcar con ⭐ a quien dirigió en el lugar']);
     if (id === 'victimas' && !this._pasoTieneDatos('victimas', r)) f.push(['tablaVictimas', 'anotar a la persona y marcar cómo está. Si no hubo víctimas, vuelva atrás y marque No']);
     else if (id === 'victimas' && r.victimas.some(v => !String(v.tipo || '').trim())) f.push(['tablaVictimas', 'marcar cómo está la persona']);
-    if (id === 'aplica') PREGUNTAS_FORM.filter(p => !this._pasosResp[p.k]).forEach(p => f.push(['preg_' + p.k, 'responder: ' + p.q]));
+    if (id === 'aplica') PREGUNTAS_FORM.filter(p => !g[p.k]).forEach(p => f.push(['preg_' + p.k, 'responder: ' + p.q]));
     return f;
+  },
+
+  /* Todo lo obligatorio que falta: [paso, campo, texto]. Como se puede saltar, ningún paso garantiza el anterior. */
+  _faltaParaEnviar(r, resp) {
+    const g = resp || this._pasosResp;
+    return PASOS_FORM.filter(p => !p.si || g[p.si] === 'si').reduce((l, p) => l.concat(this._pasosFaltantes(p.id, r, g).map(f => [p.id, f[0], f[1]])), []);
+  },
+
+  /* Lo que le falta a un borrador guardado, en pocas palabras. '' = nada, o no se pudo saber. */
+  _faltaBorrador(r) {
+    try {
+      const x = Object.assign({}, r);
+      ['clasificacion', 'victimas', 'recursos', 'organizaciones', 'causas'].forEach(k => { x[k] = Array.isArray(x[k]) ? x[k] : []; });
+      ['clasificacionOtra', 'direccion', 'barrio', 'narrativa', 'comandanteNombre'].forEach(k => { x[k] = String(x[k] || ''); });
+      const resp = r._pasos && r._pasos.resp ? Object.assign({}, r._pasos.resp) : null, g = resp || {};
+      PREGUNTAS_FORM.forEach(p => { if (this._pasoTieneDatos(p.k, x)) g[p.k] = 'si'; });
+      const NOMBRE = { tipo: 'tipo', cuando: 'fecha', donde: 'lugar', relato: 'relato', equipo: 'quién dirigió (⭐)', aplica: 'qué más hubo', victimas: 'víctimas', firma: 'quién llena' };
+      const pasos = [...new Set(this._faltaParaEnviar(x, g).map(f => f[0]))].filter(p => p !== 'aplica' || resp);   // sin pasos no hubo preguntas
+      return pasos.map(p => NOMBRE[p] || p).join(', ');
+    } catch (e) { return ''; }
   },
 
   async _pasosSiguiente(btn) {
     if (Date.now() - (this._pasoDesde || 0) < 300) return;   // doble toque: no saltarse un paso
     const id = this._paso;
-    let destino = '';
+    let destino = '', falto = true;
     await this._conBloqueo(btn, 'Siguiente', async () => {
       if ((id === 'equipo' || id === 'firma') && !this._exigirNombres(id)) return;
       if (id === 'cuando' && !this._h24Bien(document.getElementById('pantallaForm'))) return;
       const r = this.leerFormulario();
-      const faltan = this._pasosFaltantes(id, r);
+      const sinAbrir = id === this._pasoSuelto && !this._pasoTieneDatos(PASOS_FORM.find(p => p.id === id).si, r);   // entró a mirar
+      const faltan = sinAbrir ? [] : this._pasosFaltantes(id, r);
       if (faltan.length) {
         faltan.forEach(x => this._marcarCampoFalta(x[0]));
         try { this._campoVisible(faltan[0][0]).scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
         this.toast(id === 'aplica' ? 'Responda Sí o No en las preguntas marcadas' : 'Falta ' + faltan[0][1], 'error');
         return;
       }
+      falto = false;
       const choques = this._pasosHallazgos(r).filter(h => h.paso === id && h.nivel === 'choque');
       if (choques.length) {
         const seguir = await this._confirmarAsync('⚠️ <b>Revise esto antes de seguir:</b><br><br>'
@@ -4337,6 +4420,7 @@ const app = {
     });
     // Fuera del candado: _conBloqueo repone el texto del botón al terminar.
     if (destino) { this._pasosIr(destino); this._programarAutoguardado(); }
+    else if (falto && this._paso === id) document.getElementById('pasoLuego').hidden = false;
   },
 
   _pasosAtras() {
@@ -4540,7 +4624,7 @@ const app = {
       aplica: PREGUNTAS_FORM.filter(p => this._pasosResp[p.k] === 'si').length + ' de ' + PREGUNTAS_FORM.length + ' con Sí',
       victimas: junta([n(r.heridos, 'herido', 'heridos'), n(r.muertos, 'fallecido', 'fallecidos'), n(r.desaparecidos, 'desaparecido', 'desaparecidos'), n(r.victimas.filter(v => v.tipo === 'Ileso').length, 'rescatado ileso', 'rescatados ilesos')]),
       danos: junta([n(r.personasAfectadas, 'persona', 'personas'), n(r.viviendasDestruidas + r.viviendasAveriadas, 'vivienda', 'viviendas'), corto(r.areasAfectadas)]),
-      afectado: r.afectadoNombre, causa: corto(r.causas.join(', ') || r.causaProbable),
+      afectado: junta([r.afectadoNombre, r.afectadoCC && 'CC ' + r.afectadoCC, r.afectadoCel, r.firmas && r.firmas.afectado && 'firmó']), causa: corto(r.causas.join(', ') || r.causaProbable),
       orgs: corto(r.organizaciones.map(o => o.entidad).filter(Boolean).join(', ')),
       notas: corto(r.observaciones || r.recomendaciones), firma: r.comandanteNombre
     };
@@ -4557,8 +4641,14 @@ const app = {
         + '<button type="button" data-p="' + h.paso + '" onclick="app._pasosIrDesdeRevision(this.dataset.p)">' + (nivel === 'choque' ? 'Corregir' : 'Agregar') + '</button></div>').join('') + '</div>';
     };
     const res = this._pasosResumen(r);
-    document.getElementById('pasoRevision').innerHTML =
-      (grupo('choque', 'No concuerda') + grupo('dato', 'Le falta, pero puede enviar así') || '<p class="paso-bien">Todo concuerda. Puede enviar el reporte.</p>')
+    const falta = r.consecutivo ? [] : this._faltaParaEnviar(r);
+    const pasosFalta = [...new Set(falta.map(f => f[0]))];
+    const obligatorio = !falta.length ? '' : '<div class="paso-hallazgos choque"><h4>Falta para poder enviar</h4>' + pasosFalta.map(id => {
+      const l = falta.filter(f => f[0] === id), t = id === 'aplica' ? 'responder Sí o No en "¿Qué más hubo?"' : l.map(f => f[2]).join(' y ');
+      return '<div class="paso-hallazgo"><p>' + this._esc(t.charAt(0).toUpperCase() + t.slice(1)) + '.</p><button type="button" data-p="' + id + '" onclick="app._pasosIrDesdeRevision(this.dataset.p)">Llenar</button></div>';
+    }).join('') + '</div>';
+    document.getElementById('pasoRevision').innerHTML = obligatorio +
+      (grupo('choque', 'No concuerda') + grupo('dato', 'Le falta, pero puede enviar así') || (falta.length ? '' : '<p class="paso-bien">Todo concuerda. Puede enviar el reporte.</p>'))
       + '<div class="paso-resumen">' + this._pasosLista().filter(p => p.id !== 'revisar').map(p =>
         '<button type="button" data-p="' + p.id + '" onclick="app._pasosIrDesdeRevision(this.dataset.p)"><span>' + this._esc(p.titulo) + '</span><b>' + this._esc(res[p.id] || 'Sin llenar') + '</b></button>').join('') + '</div>';
   },
@@ -4744,6 +4834,16 @@ const app = {
     if (this._pasosActivo && Date.now() - (this._pasoDesde || 0) < 600) return;
     if (!this._h24Bien(document.getElementById('pantallaForm'))) return;
     let r = this.leerFormulario();
+    // Por pasos se puede saltar: aquí se exige lo que cada paso exigía al tocar "Siguiente".
+    const pend = this._pasosActivo && !r.consecutivo ? this._faltaParaEnviar(r) : [];
+    if (pend.length) {
+      const id = pend[0][0], deEste = pend.filter(f => f[0] === id), otros = new Set(pend.map(f => f[0])).size - 1;
+      this._pasosIrDesdeRevision(id);
+      deEste.forEach(f => this._marcarCampoFalta(f[1]));
+      try { this._campoVisible(deEste[0][1]).scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      this.toast((id === 'aplica' ? 'Responda Sí o No en las preguntas marcadas' : 'Falta ' + deEste[0][2]) + (otros ? ' (y ' + otros + (otros === 1 ? ' paso más)' : ' pasos más)') : ''), 'error');
+      return;
+    }
     // Un reporte ya numerado puede ser anterior a que el barrio fuera obligatorio: no se le exige al editar.
     const sinBarrio = !r.barrio.trim() && !r.consecutivo, sinEstrella = this._faltaEstrella(r);
     if (!r.narrativa || !r.direccion || !r.comandanteNombre || !r.fechaLlamada || sinBarrio || sinEstrella) {
@@ -8286,10 +8386,15 @@ const app = {
     await DB.guardarReporte(base);
   },
 
+  // No cuenta lo que la app pone sola (fecha de la llamada, municipio, localidad, quien llena). Un campo nuevo del reporte se agrega aquí.
   _formVacio() {
     const v = id => String((document.getElementById(id) || {}).value || '').trim();
-    return !['f_narrativa', 'f_direccion', 'f_barrio', 'f_condiciones', 'f_reporta_nombre', 'f_reporta_tel', 'f_acciones', 'f_afectado_nombre'].some(v)
-      && !document.querySelector('[data-grupo="clasificacion"]:checked') && !this.fotosTemp.some(Boolean) && !this.leerRecursos().length;
+    const conAlgo = t => this.leerTabla(t).some(f => Object.values(f).some(x => String(x || '').trim()));
+    return !['f_narrativa', 'f_direccion', 'f_barrio', 'f_condiciones', 'f_reporta_nombre', 'f_reporta_tel', 'f_reporta_relacion', 'f_acciones', 'f_afectado_nombre', 'f_afectado_cc', 'f_afectado_cel',
+      'f_fecha_salida', 'f_fecha_llegada', 'f_fecha_cierre', 'f_clasif_otra', 'f_referencia', 'f_observaciones_mando', 'f_origen', 'f_areas_afectadas', 'f_causa_prob', 'f_evidencias', 'f_causa_confirm', 'f_observaciones', 'f_recomendaciones'].some(v)
+      && !['f_muertos', 'f_heridos', 'f_desaparecidos', 'f_personas_afectadas', 'f_familias_afectadas', 'f_viv_destruidas', 'f_viv_averiadas', 'f_hectareas', 'f_vias', 'f_puentes', 'f_perdida'].some(id => +v(id) > 0)
+      && !(this.modoUbicacion === 'manual' && v('f_lat_manual')) && !Object.values(this.firmas || {}).some(Boolean) && !conAlgo('tablaVictimas') && !conAlgo('tablaOrgs')
+      && !document.querySelector('[data-grupo="clasificacion"]:checked, [data-grupo="causas"]:checked') && !this.fotosTemp.some(Boolean) && !this.leerRecursos().length;
   },
 
   // Fotos y firmas que se agregaron al corregir: son las únicas que se suben otra vez.
