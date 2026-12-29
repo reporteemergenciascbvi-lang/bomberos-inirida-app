@@ -22,10 +22,10 @@ const URL_BACKEND = 'https://script.google.com/macros/s/AKfycbzVI3oEk78vHY2kQ15o
 // está vacía y el botón lo dice ("Video: próximamente"). Es un solo lugar que cambiar.
 const URL_TUTORIAL_VIDEO = '';
 const APP_VERSION = '6.97';
-// Reportes creados desde aquí: firma quien llena el reporte. Los anteriores conservan «Comandante del incidente». Misma fecha en Codigo.gs.
+// En TODO reporte firma quien lo llenó (ítem 13) y el Comandante de Incidente firma aparte: no se emitió ningún PDF con el esquema viejo, así que no hay papeles que preservar. _firmaLlena ya no distingue por fecha; la constante se conserva solo por paridad con Codigo.gs (misma fecha).
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
-  'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial y ahora también se guarda si la agregás o la cambiás al editar un reporte ya enviado (antes esa firma se perdía al editar). En "Ver" el reporte muestra por separado la firma de quien llenó el reporte y la del Comandante de Incidente, para no confundirlos. Quien llena el reporte sigue firmando en el item 13.',
+  'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial y ahora también se guarda si la agregás o la cambiás al editar un reporte ya enviado (antes esa firma se perdía al editar). En "Ver" el reporte muestra por separado la firma de quien llenó el reporte y la del Comandante de Incidente, para no confundirlos. Quien llena el reporte sigue firmando en el item 13. El PDF oficial y la página de verificación del QR ya no dicen «Comandante» en ningún reporte: todos muestran «quien llenó el reporte» y, aparte, el Comandante de Incidente (⭐) — como aún no se había emitido ningún documento con el formato anterior, se unificó también en los reportes viejos.',
   'v6.96: Al editar un reporte ya numerado, si un nombre de personal es de la base pero quedó mal escrito (con grado o sin apellido), la app pide corregirlo antes de guardar; antes lo dejaba pasar y salía repetido en Operatividad. Un retirado o alguien de otra institución, que no está en la base, sigue pasando sin trabar.',
   'v6.95: Los nombres de personal salen solo de la base, en reportes y en actividades: si alguien no aparece, elijalo de la lista o corrija como esta escrito. Las personas nuevas las registra un administrador en el Panel, pestana Personal.',
   'v6.94: Las horas van en formato militar en toda la app: 1700 son las 5 de la tarde. El reporte lo firma quien lo llena, y es obligatorio marcar con ⭐ a quien dirigió.',
@@ -3572,8 +3572,8 @@ const app = {
     document.getElementById('f_comandante_cc').value = mia ? u.cedula || '' : nueva ? nueva.cedula : '';
   },
 
-  /* Reporte creado cuando ya firmaba quien lo llena. */
-  _firmaLlena(r) { return new Date(r.fechaCreacion || 0) >= new Date(FIRMA_LLENA_DESDE); },
+  /* Desde v6.97 TODO reporte usa el esquema nuevo (no se emitió ningún PDF con el viejo): quien llenó firma en el ítem 13 y el Comandante de Incidente firma aparte. */
+  _firmaLlena(r) { return true; },
 
   /* Todo reporte nuevo con gente dice quién dirigió. */
   _faltaEstrella(r) {
