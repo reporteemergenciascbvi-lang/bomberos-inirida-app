@@ -25,7 +25,7 @@ const APP_VERSION = '6.97';
 // Reportes creados desde aquí: firma quien llena el reporte. Los anteriores conservan «Comandante del incidente». Misma fecha en Codigo.gs.
 const FIRMA_LLENA_DESDE = '2026-12-27T00:00:00-05:00';
 const APP_VERSION_NOTAS = [
-  'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial. Quien llena el reporte sigue firmando en el item 13.',
+  'v6.97: Al marcar con la estrella (⭐) al Comandante de Incidente aparece un espacio para que firme en el reporte; esa firma sale en el PDF oficial y ahora también se guarda si la agregás o la cambiás al editar un reporte ya enviado (antes esa firma se perdía al editar). En "Ver" el reporte muestra por separado la firma de quien llenó el reporte y la del Comandante de Incidente, para no confundirlos. Quien llena el reporte sigue firmando en el item 13.',
   'v6.96: Al editar un reporte ya numerado, si un nombre de personal es de la base pero quedó mal escrito (con grado o sin apellido), la app pide corregirlo antes de guardar; antes lo dejaba pasar y salía repetido en Operatividad. Un retirado o alguien de otra institución, que no está en la base, sigue pasando sin trabar.',
   'v6.95: Los nombres de personal salen solo de la base, en reportes y en actividades: si alguien no aparece, elijalo de la lista o corrija como esta escrito. Las personas nuevas las registra un administrador en el Panel, pestana Personal.',
   'v6.94: Las horas van en formato militar en toda la app: 1700 son las 5 de la tarde. El reporte lo firma quien lo llena, y es obligatorio marcar con ⭐ a quien dirigió.',
@@ -6553,13 +6553,16 @@ const app = {
         <div style="margin-top:6px;"><strong>Recomendaciones:</strong><br>${fmt(r.recomendaciones)}</div>
       `)}
 
-      ${card(this._firmaLlena(r) ? '✍️ Quien llenó el reporte' : '👨‍🚒 Comandante', `
+      ${card('✍️ Quien llenó el reporte', `
         ${fila('Nombre', r.comandanteNombre)}
         ${fila('Grado', r.comandanteGrado)}
         ${fila('CC', r.comandanteCC)}
         ${fila('Estación', r.comandanteEstacion)}
-        ${r.comandanteIncidente ? fila('Comandante de incidente', r.comandanteIncidente) : ''}
       `)}
+
+      ${(r.comandanteIncidente || _srcFirmaCI) ? card('⭐ Comandante de Incidente', `
+        ${fila('Nombre', r.comandanteIncidente)}
+      `) : ''}
 
       ${card('📱 Operador que reportó', `
         ${fila('Nombre', r.operador)}
@@ -6574,8 +6577,8 @@ const app = {
       ${card('✍️ Firmas', `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
           ${renderFirma(_srcFirmaAf, 'Firma del afectado')}
-          ${renderFirma(_srcFirmaCmd, this._firmaLlena(r) ? 'Firma de quien llenó el reporte' : 'Firma del comandante')}
-          ${_srcFirmaCI ? renderFirma(_srcFirmaCI, 'Firma del comandante de incidente') : ''}
+          ${renderFirma(_srcFirmaCmd, 'Firma de quien llenó el reporte')}
+          ${_srcFirmaCI ? renderFirma(_srcFirmaCI, 'Firma del Comandante de Incidente (⭐)') : ''}
         </div>
       `)}
 
@@ -8219,7 +8222,7 @@ const app = {
       if (!d) this.toast('Sin respuesta del servidor: se abre la copia de este teléfono.', 'info');
     }
     const numero = r.consecutivo || '', nuevas = r.fotosNuevas || [], fn = r.firmasNuevas || {}, f = r.firmas || {};
-    const antes = numero ? { fotos: new Set((r.fotos || []).filter(x => !nuevas.includes(x))), firmas: { afectado: fn.afectado ? '' : f.afectado, comandante: fn.comandante ? '' : f.comandante } } : null;
+    const antes = numero ? { fotos: new Set((r.fotos || []).filter(x => !nuevas.includes(x))), firmas: { afectado: fn.afectado ? '' : f.afectado, comandante: fn.comandante ? '' : f.comandante, comandanteIncidente: fn.comandanteIncidente ? '' : f.comandanteIncidente } } : null;
     const pend = r._edicion;
     delete r._edicion;
     let seguir = false;
@@ -8269,7 +8272,7 @@ const app = {
     const c = Object.assign({}, r);
     ['fechaModificacion', '_pasos', '_edicion', 'operador', 'operadorEmail', 'operadorGrado', 'operadorCC', 'operadorTel', 'totalPersonal'].forEach(k => delete c[k]);
     c.fotos = (r.fotos || []).map(f => f.length + f.slice(-24));
-    c.firmas = ['afectado', 'comandante'].map(k => String((r.firmas || {})[k] || '').length);
+    c.firmas = ['afectado', 'comandante', 'comandanteIncidente'].map(k => String((r.firmas || {})[k] || '').length);
     return JSON.stringify(c);
   },
 
@@ -8293,7 +8296,7 @@ const app = {
   _mediosNuevos(r, previo) {
     const a = this._mediosAntes || { fotos: new Set((previo || {}).fotos || []), firmas: (previo || {}).firmas || {} }, f = r.firmas || {};
     const nueva = k => (/^data:/.test(f[k] || '') && f[k] !== a.firmas[k]) ? f[k] : '';
-    return { fotosNuevas: (r.fotos || []).filter(x => /^data:/.test(x) && !a.fotos.has(x)), firmasNuevas: { afectado: nueva('afectado'), comandante: nueva('comandante') } };
+    return { fotosNuevas: (r.fotos || []).filter(x => /^data:/.test(x) && !a.fotos.has(x)), firmasNuevas: { afectado: nueva('afectado'), comandante: nueva('comandante'), comandanteIncidente: nueva('comandanteIncidente') } };
   },
 
   _pintarFotosYa() {
